@@ -167,6 +167,24 @@ describe('static store', () => {
       ]);
     });
 
+    test('store.subscribe debounce with waitOnRunNow=false keeps maxWait for later changes', async () => {
+      const state = createStore(1);
+      const listener = vi.fn();
+      state.subscribe(listener, { debounce: { wait: 5, maxWait: 10, waitOnRunNow: false } });
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      for (let index = 2; index <= 5; index++) {
+        state.set(index);
+        vi.advanceTimersByTime(4);
+      }
+
+      // Debounced by `wait`, but flushed `maxWait` after the first change despite continuous changes.
+      expect(listener.mock.calls).toMatchObject([
+        [1, undefined],
+        [4, 1],
+      ]);
+    });
+
     test('store.subscribe default equals', async () => {
       const state = createStore({ a: 1 });
       const listener = vi.fn();
