@@ -423,6 +423,16 @@ A custom storage can get the same batching by offering `setItems(entries)`, wher
 
 `await client.ready` resolves when persisted data has been loaded, `await client.flushStorage()` when everything has been written.
 
+### Several tabs
+
+Tabs of one browser share the storage. To keep them from overwriting each other's data, only one tab writes to it at a time. This is coordinated with the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and needs no setup.
+
+- The first tab is in charge of the storage. All other tabs read it when they start and then work normally - live, with optimistic writes - but nothing they do is persisted.
+- When the tab in charge is closed, another one takes over: it stores its own state and sends pending changes that the closed tab had not got through.
+- A pending change that was made offline in a tab that is not in charge is lost if that tab is closed before it reconnects or takes over. `client.isPersisting` (a store) tells whether a client is the one in charge.
+
+Pass `locks: false` if there only ever is one client per storage.
+
 To show whether the client is online, subscribe to its connection state. It is a regular store:
 
 ```tsx
@@ -631,7 +641,7 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **No partial updates.** `put` replaces the whole item.
 - **A query that was dropped from memory is not restored from storage within the same session.** While offline, it stays empty until the next reload. Raise `memoryRetention` if that matters.
 - **Starting or revalidating a query looks at all local items once.** Changes afterwards are cheap, but a client with hundreds of thousands of items and many short-lived queries will notice.
-- **The server checks every subscription for every change.** Equal queries of different connections are only evaluated once, but there is no index of subscriptions yet.
+- **The server checks every distinct query for every change.** Equal queries of many connections are evaluated once, but different queries are not indexed against each other yet.
 - **Resend protection is per node and in memory.** After a node restart or a switch to another node, a write that is sent again is applied again. That is harmless with `lastWriteWins`.
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.
 - **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.

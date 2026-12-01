@@ -1,5 +1,6 @@
 import {
   ClientStorage,
+  type ClientStorageBackend,
   type StoredItem,
   type StoredMeta,
   type StoredMutation,
@@ -32,7 +33,6 @@ import { calcDuration } from '@lib/duration';
 import { simpleHash } from '@lib/hash';
 import isPromise from '@lib/isPromise';
 import { queue, type Queue } from '@lib/queue';
-import type { PersistStorage } from '@persist/persistStorage';
 
 export interface CollectionRejection<TCollection extends Collection> {
   type: 'put' | 'delete';
@@ -52,13 +52,25 @@ export class CollectionRejectError<TCollection extends Collection = Collection> 
   }
 }
 
+/** The part of the Web Locks API that is needed. */
+export interface ClientLocks {
+  request(name: string, callback: () => Promise<unknown>): Promise<unknown>;
+}
+
 export interface ClientCollectionOptions<TCollection extends Collection> {
   collection: TCollection;
   connection: ClientConnection;
   /** If set, items, sync positions and pending mutations survive reloads - and the collection can be used offline.
    * Data of different users has to be kept apart, e.g. by using a `storageKey` per user.
    */
-  storage?: PersistStorage;
+  storage?: ClientStorageBackend;
+  /**
+   * Coordinates several clients that share a storage - usually the tabs of a browser. Only one of them writes to the storage at a time.
+   * The others work normally, but nothing they do is persisted until they take over, which happens when the writing client is gone.
+   * Set to false if you are sure that there only ever is one client per storage.
+   * @default navigator.locks, where available
+   */
+  locks?: ClientLocks | false;
   /** Prefix for all storage keys
    * @default `cross-state:collection:${domain}:`
    */
@@ -182,6 +194,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   readonly clientId: string = randomId();
   /** Whether there currently is a connection to the server. A store, so it can be subscribed to. */
   readonly isConnected: Store<boolean>;
+  /** Whether this client is the one that writes to the storage. Always true without a storage or without `locks`. */
+  readonly isPersisting: Store<boolean> = new Store<boolean>(true);
+  protected releaseLock?: () => void;
 
   /** Items as confirmed by the server */
   protected base: Map<string, BaseRecord<TCollection>> = new Map();
@@ -240,6 +255,32 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         options.storageKey ?? `cross-state:collection:${collection.domain}:`,
       );
 
+      const storageKey = options.storageKey ?? `cross-state:collection:${collection.domain}:`;
+      const locks =
+        options.locks ?? (globalThis.navigator as { locks?: ClientLocks } | undefined)?.locks;
+
+      if (locks) {
+        this.storage.writable = false;
+        this.isPersisting.set(false);
+
+        void locks
+          .request(`cross-state:${storageKey}`, () => {
+            if (this.disposed) {
+              return Promise.resolve();
+            }
+
+            this.takeOver();
+
+            // The lock is held until this client is disposed - or its tab is closed
+            return new Promise<void>((resolve) => {
+              this.releaseLock = resolve;
+            });
+          })
+          .catch((error) => {
+            console.error(`[${collection.domain}] Failed to coordinate storage access:`, error);
+          });
+      }
+
       const state = this.storage.load();
 
       if (isPromise(state)) {
@@ -263,6 +304,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   dispose(): void {
     this.disposed = true;
     clearTimeout(this.releaseTimer);
+    // Let another client take over the storage
+    this.releaseLock?.();
 
     for (const cancel of this.cancels) {
       cancel();
@@ -1143,7 +1186,156 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     });
   }
 
-  protected load(state: Awaited<ReturnType<ClientStorage['load']>>): void {
+  /**
+   * This client is now the one that writes to the storage.
+   * If another client was in charge before, the storage holds its state: What it had in addition is adopted, the rest is replaced with what we know.
+   */
+  protected takeOver(): void {
+    const { storage } = this;
+
+    if (!storage) {
+      return;
+    }
+
+    if (!this.loaded) {
+      // The initial load is still running and will see that we are in charge
+      storage.writable = true;
+      this.isPersisting.set(true);
+      return;
+    }
+
+    const merge = (state: Awaited<ReturnType<ClientStorage['load']>>) => {
+      if (this.disposed) {
+        return;
+      }
+
+      storage.writable = true;
+      this.isPersisting.set(true);
+
+      // Who knows more about an item - the storage or we? Whoever has seen later changes.
+      // A query that is complete up to some position knows about everything it matches up to that position: what exists, and what does not.
+      type Knowledge = { query: GetParam<TCollection, 'query'>; seq: number }[];
+
+      const sameEpoch = state.meta?.epoch === undefined || state.meta.epoch === this.epoch;
+      const storedQueries = (sameEpoch ? (state.meta?.queries ?? []) : []) as StoredReleasedQuery[];
+
+      if (!sameEpoch) {
+        // Versions in the storage mean nothing to us. It is replaced with what we have.
+        for (const key of state.items.keys()) {
+          storage.setItem(key, undefined);
+        }
+
+        state.items.clear();
+        state.meta = null;
+      }
+
+      const theirs: Knowledge = storedQueries
+        .filter((stored) => stored.cursor && !stored.released)
+        .map((stored) => ({
+          query: stored.query as GetParam<TCollection, 'query'>,
+          seq: stored.cursor![1],
+        }));
+
+      const ours: Knowledge = Array.from(this.queries.values())
+        .filter((collQuery) => collQuery.cursor !== null && !collQuery.released)
+        .map((collQuery) => ({ query: collQuery.query, seq: collQuery.cursor![1] }));
+
+      const knownUpTo = (knowledge: Knowledge, item: unknown) =>
+        Math.max(
+          -1,
+          ...knowledge.filter(({ query }) => matchesUntyped(item, query)).map(({ seq }) => seq),
+        );
+
+      for (const [key, stored] of state.items) {
+        const record = this.base.get(key);
+
+        if (record) {
+          if (stored.v > record.v && !(stored as StoredOrphan).orphan) {
+            // The storage has a later state
+            this.base.set(key, {
+              ...record,
+              item: stored.item as GetParam<TCollection, 'item'>,
+              v: stored.v,
+            });
+            this.changed(key);
+          }
+        } else {
+          const us = knownUpTo(ours, stored.item);
+
+          if (us >= 0 && us >= knownUpTo(theirs, stored.item)) {
+            // We would have it, if it still existed
+            state.items.delete(key);
+            storage.setItem(key, undefined);
+          }
+        }
+      }
+
+      for (const [key, record] of Array.from(this.base)) {
+        if (
+          !state.items.has(key) &&
+          knownUpTo(theirs, record.item) > knownUpTo(ours, record.item)
+        ) {
+          // The storage would have it, if it still existed
+          this.base.delete(key);
+          this.changed(key);
+        }
+      }
+
+      // After that, a query is complete up to the later of both positions
+      for (const stored of storedQueries) {
+        const collQuery = this.queries.get(simpleHash(stored.query));
+
+        if (
+          collQuery?.cursor &&
+          !collQuery.released &&
+          stored.cursor &&
+          !stored.released &&
+          stored.cursor[1] > collQuery.cursor[1]
+        ) {
+          collQuery.cursor = stored.cursor;
+        }
+      }
+
+      // Pending changes of the previous client must not get lost. Ours are already there.
+      state.mutations = state.mutations.filter(
+        (stored) =>
+          !this.outbox.some(
+            (mutation) => mutation.clientId === stored.clientId && mutation.n === stored.n,
+          ),
+      );
+
+      this.load(state, true);
+
+      for (const [key, record] of this.base) {
+        if (!record.orphan) {
+          storage.setItem(key, { item: record.item, v: record.v });
+        }
+      }
+
+      for (const mutation of this.outbox) {
+        this.persistMutation(mutation);
+      }
+
+      this.persistMeta();
+      this.flushOutbox();
+    };
+
+    try {
+      const state = storage.load();
+
+      if (isPromise(state)) {
+        state.then(merge, (error) => {
+          console.error(`[${this.options.collection.domain}] Failed to take over storage:`, error);
+        });
+      } else {
+        merge(state);
+      }
+    } catch (error) {
+      console.error(`[${this.options.collection.domain}] Failed to take over storage:`, error);
+    }
+  }
+
+  protected load(state: Awaited<ReturnType<ClientStorage['load']>>, isTakeOver = false): void {
     const { collection } = this.options;
     const threshold = Date.now() - calcDuration(this.options.retention ?? { days: 7 });
     const retained: GetParam<TCollection, 'query'>[] = [];
@@ -1200,8 +1392,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
     }
 
-    // Mutations of earlier sessions come first
-    const restored = state.mutations.map((mutation): PendingMutation<TCollection> => {
+    // Mutations of earlier sessions come first.
+    // Unless another client is in charge of the storage: Then they are its business.
+    const mutations = this.storage?.writable === false ? [] : state.mutations;
+    const restored = mutations.map((mutation): PendingMutation<TCollection> => {
       const id = (
         mutation.type === 'put'
           ? (mutation.payload as GetParam<TCollection, 'item'>)[collection.id]
@@ -1226,7 +1420,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
     }
 
-    if (this.options.connection.isConnected) {
+    if (this.options.connection.isConnected && !isTakeOver) {
       this.online(true);
     }
 

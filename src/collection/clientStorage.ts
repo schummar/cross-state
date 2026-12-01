@@ -64,6 +64,8 @@ export class ClientStorage {
   protected pending: Map<string, string | null> = new Map();
   protected getMeta?: () => StoredMeta;
   protected flushScheduled = false;
+  /** While false, nothing is written: Another client is in charge of the storage. */
+  writable = true;
 
   constructor(
     storage: ClientStorageBackend,
@@ -169,6 +171,10 @@ export class ClientStorage {
   }
 
   protected write(key: string, value: unknown): void {
+    if (!this.writable) {
+      return;
+    }
+
     try {
       // Re-insert, so the order of writes is kept
       this.pending.delete(this.prefix + key);
@@ -191,6 +197,10 @@ export class ClientStorage {
 
   /** Meta data changes frequently, so writes are coalesced: The latest state is read right before it is written. */
   setMeta(getMeta: () => StoredMeta): void {
+    if (!this.writable) {
+      return;
+    }
+
     this.getMeta = getMeta;
     this.schedule();
   }
