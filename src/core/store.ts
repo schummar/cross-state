@@ -67,6 +67,8 @@ function noop() {
   return undefined;
 }
 
+const noListeners: readonly Listener[] = [];
+
 export class Store<T> {
   private static hooks?: Set<(this: Store<any>, store: Store<any>) => void>;
 
@@ -81,9 +83,11 @@ export class Store<T> {
   protected calculatedValue?: CalculatedValue<T>;
   protected defaultValue?: CalculatedValue<T>;
 
-  protected listeners: Map<Listener, boolean> = new Map();
+  /** Listeners that keep the store active. Notified before passive listeners. */
+  protected activeListeners: Set<Listener> = new Set();
 
-  protected activeListenerCount = 0;
+  /** Listeners subscribed with `passive: true`. */
+  protected passiveListeners: Set<Listener> = new Set();
 
   protected effects: Map<
     Effect<Store<T>>,
@@ -219,16 +223,16 @@ export class Store<T> {
       innerListener = debounce(innerListener, debounceOption);
     }
 
-    this.listeners.set(innerListener, !passive);
+    const listeners = passive ? this.passiveListeners : this.activeListeners;
+    listeners.add(innerListener);
+
     const cancel = () => {
-      if (this.listeners.delete(innerListener) && !passive) {
-        this.activeListenerCount--;
+      if (listeners.delete(innerListener) && !passive) {
         this.onUnsubscribe();
       }
     };
 
     if (!passive) {
-      this.activeListenerCount++;
       this.onSubscribe();
     }
 
@@ -399,11 +403,11 @@ export class Store<T> {
 
   /** Return whether the store is currently active, which means whether it has at least one subscriber. */
   isActive(): boolean {
-    return this.activeListenerCount > 0;
+    return this.activeListeners.size > 0;
   }
 
   protected onSubscribe(): void {
-    if (this.activeListenerCount > 1) return;
+    if (this.activeListeners.size > 1) return;
 
     for (const [effect, { handle, retain, timeout }] of this.effects.entries()) {
       if (timeout !== undefined) {
@@ -419,7 +423,7 @@ export class Store<T> {
   }
 
   protected onUnsubscribe(): void {
-    if (this.activeListenerCount > 0) return;
+    if (this.activeListeners.size > 0) return;
 
     for (const [effect, { handle, retain, timeout }] of this.effects.entries()) {
       if (!retain) {
@@ -463,11 +467,10 @@ export class Store<T> {
     const n = {};
     this.notifyId = n;
 
-    const active: Listener[] = [];
-    const passive: Listener[] = [];
-    this.listeners.forEach((isActive, listener) => {
-      (isActive ? active : passive).push(listener);
-    });
+    // Snapshot both, so listeners added while notifying are not called in this round.
+    const active = this.activeListeners.size > 0 ? Array.from(this.activeListeners) : noListeners;
+    const passive =
+      this.passiveListeners.size > 0 ? Array.from(this.passiveListeners) : noListeners;
 
     for (const listener of active) {
       listener();
