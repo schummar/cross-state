@@ -170,8 +170,19 @@ export class Store<T> {
       return current.value;
     }
 
-    if (current) {
-      current.stop();
+    return this.getSlow(current);
+  }
+
+  /** The rare path of {@link get}, kept separate so `get` stays small. */
+  protected getSlow(checked: CalculatedValue<T> | undefined): T {
+    // Reading dependencies while checking can synchronously replace the calculation (e.g. an
+    // effect teardown changing another dependency). Then start over with the current one.
+    if (this.calculatedValue !== checked) {
+      return this.get();
+    }
+
+    if (checked) {
+      checked.stop();
       this.calculatedValue = undefined;
     }
 

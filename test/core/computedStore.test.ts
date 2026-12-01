@@ -327,3 +327,33 @@ describe('computed store reentrant recalculation result', () => {
     expect(computed.get()).toBe(100);
   });
 });
+
+describe('computed store reentrant validation', () => {
+  test('get() returns the current value when validating replaced the calculation', () => {
+    const flag = createStore(true);
+    const e = createStore(0);
+    // Deactivating `a` synchronously changes `e`.
+    const a = createStore(1, {
+      effect: () => () => e.set(1),
+    });
+    // `d` stays 10, but stops using `a` when `flag` turns false.
+    const d = createStore<number>(({ use }) => {
+      if (use(flag)) {
+        use(a);
+      }
+      return 10;
+    });
+    const computed = createStore<number>(({ use }) => use(e) + use(d));
+
+    // Subscribed to `flag` before `d` is, so this reads `computed` before anything is invalidated.
+    const seen: number[] = [];
+    flag.subscribe(() => seen.push(computed.get()), { runNow: false });
+    computed.subscribe(() => undefined);
+    expect(computed.get()).toBe(10);
+
+    flag.set(false);
+    expect(e.get()).toBe(1);
+    expect(seen).toEqual([11]);
+    expect(computed.get()).toBe(11);
+  });
+});

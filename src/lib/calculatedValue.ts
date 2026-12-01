@@ -291,7 +291,8 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
   }
 
   function check() {
-    if (alwaysStale) {
+    // Stopped also means replaced, which can happen while dependencies are read below.
+    if (alwaysStale || isStopped) {
       return false;
     }
 
@@ -321,7 +322,7 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
     }
 
     validatedAt = version;
-    return true;
+    return !isStopped;
   }
 
   function stop() {
