@@ -508,12 +508,12 @@ describe('authorization', () => {
     expect(await client.get({ userId: { $in: ['1', '2'] } })).toHaveLength(2);
   });
 
-  test('auth can deny everything', async () => {
+  test('reading can be denied per user', async () => {
     const collection = createCollection({
       domain: 'email',
       schema: Email,
       id: 'id',
-      auth: (user: User) => user.name === 'Alice',
+      authorizeRead: (user: User) => user.name === 'Alice',
     });
     const server = new ServerCollection({
       collection,
@@ -533,6 +533,38 @@ describe('authorization', () => {
     expect(await connect(alice).get({})).toEqual(exampleEmails);
 
     const query = connect(bob).getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    expect(query.get()).toMatchObject({ status: 'pending', items: [], error: 'Forbidden' });
+    error.mockRestore();
+  });
+
+  test("authorizeRead: 'disallow-all' denies everything, 'allow-all' nothing", async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const connect = (authorizeRead: 'allow-all' | 'disallow-all') => {
+      const collection = createCollection({
+        domain: 'email',
+        schema: Email,
+        id: 'id',
+        authorizeRead,
+      });
+      const server = new ServerCollection({
+        collection,
+        store: new InMemoryStore({ collection, initialData: exampleEmails }),
+      });
+
+      return createClientCollection({
+        collection,
+        connection: new DirectConnection({ accept: (connection) => server.connect(connection) })
+          .client,
+      });
+    };
+
+    expect(await connect('allow-all').get({})).toEqual(exampleEmails);
+
+    const query = connect('disallow-all').getQuery({});
     using _ = query.subscribe(() => undefined);
     await settle();
 

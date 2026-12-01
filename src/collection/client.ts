@@ -11,7 +11,6 @@ import {
   type DigestEntry,
 } from '@collection/digest';
 import { matchesUntyped, type FilterInput } from '@collection/filter';
-import { randomId } from '@collection/inMemoryStore';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -19,6 +18,7 @@ import type {
   DigestMode,
   RejectReason,
 } from '@collection/protocol';
+import { randomId } from '@collection/randomId';
 import type { GetIdType, GetParam } from '@collection/types';
 import type { Duration } from '@core/commonTypes';
 import { Store } from '@core/store';
@@ -151,6 +151,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** Resolves when persisted state has been loaded. */
   readonly ready: Promise<void>;
   readonly clientId: string = randomId();
+  /** Whether there currently is a connection to the server. A store, so it can be subscribed to. */
+  readonly isConnected: Store<boolean>;
 
   /** Items as confirmed by the server */
   protected base: Map<string, BaseRecord<TCollection>> = new Map();
@@ -174,6 +176,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
+    this.isConnected = new Store(connection.isConnected);
 
     this.cancels.push(
       connection.onMessage(collection.domain, (message) => {
@@ -304,12 +307,12 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
    * Create or replace an item. The change is visible locally right away.
    * The promise resolves when the server has confirmed the change and rejects with a `CollectionRejectError` if the server refuses it.
    */
-  update(item: GetParam<TCollection, 'item'>): Promise<void> {
+  put(item: GetParam<TCollection, 'item'>): Promise<void> {
     const id = item[this.options.collection.id] as GetIdType<TCollection>;
     return this.mutate('put', id, item);
   }
 
-  /** Delete an item. See `update`. */
+  /** Delete an item. See `put`. */
   delete(id: GetIdType<TCollection>): Promise<void> {
     return this.mutate('delete', id, id);
   }
@@ -404,6 +407,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   protected online(silent = false): void {
+    this.isConnected.set(true);
+
     if (!this.loaded) {
       return;
     }
@@ -418,6 +423,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   protected offline(): void {
+    this.isConnected.set(false);
     this.wire.clear();
     this.tombstones.clear();
 

@@ -429,7 +429,7 @@ export const todos = createCollection({
   domain: 'todos',
   schema: Todo,
   id: 'id',
-  auth: (user: { id: string }) => ({ userId: user.id }), // users only see their own todos
+  authorizeRead: (user: { id: string }) => ({ userId: user.id }), // users only see their own todos
   authorizeWrite: ({ oldItem, newItem }, user) =>
     (oldItem ?? newItem)?.userId === user.id && (newItem ?? oldItem)?.userId === user.id,
 });
@@ -452,11 +452,11 @@ const client = createClientCollection({
 });
 
 function OpenTodos() {
-  const open = useCollection(client, { query: { done: false } }); // live, typed, kept up to date
+  const open = useCollection(client, { done: false }); // live, typed, kept up to date
 
   return open.map((todo) => (
     // visible immediately, confirmed by the server later - or rolled back
-    <li key={todo.id} onClick={() => client.update({ ...todo, done: true })}>
+    <li key={todo.id} onClick={() => client.put({ ...todo, done: true })}>
       {todo.title}
     </li>
   ));

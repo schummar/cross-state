@@ -36,7 +36,7 @@ export const emailCollection = createCollection({
   schema: Email,
   filter: filterSchema(Email),
   id: 'id',
-  authorizeWrite: false,
+  authorizeWrite: 'allow-all',
 });
 
 /** Users can only read and write their own emails. Admins can do everything. */
@@ -44,7 +44,7 @@ export const privateEmailCollection = createCollection({
   domain: 'privateEmail',
   schema: Email,
   id: 'id',
-  auth(user: User) {
+  authorizeRead(user: User) {
     return user.isAdmin ? true : { userId: user.id };
   },
   authorizeWrite({ oldItem, newItem }, user: User) {
@@ -59,7 +59,7 @@ export const userCollection = createCollection({
   domain: 'user',
   schema: User,
   id: 'id',
-  authorizeWrite: false,
+  authorizeWrite: 'allow-all',
 });
 
 export const exampleEmails: readonly Email[] = [
@@ -109,6 +109,19 @@ export async function settle(rounds = 20): Promise<void> {
   }
 }
 
+/** A store that lets tests change data behind the back of all servers: No new version, no notification. */
+export class TestStore extends InMemoryStore<typeof emailCollection> {
+  tamper(item: Email | null, id?: string): void {
+    if (item === null) {
+      this.data.delete(this.key(id as string));
+      return;
+    }
+
+    const key = this.key(item.id);
+    this.data.set(key, { item, v: this.data.get(key)?.v ?? 0 });
+  }
+}
+
 export interface Peer {
   link: DirectConnection<User>;
   client: ReturnType<typeof createClientCollection<typeof emailCollection>>;
@@ -130,7 +143,7 @@ export interface SetupOptions {
 
 /** One server with a single email collection and any number of clients. */
 export function setup(options: SetupOptions = {}): {
-  store: InMemoryStore<typeof emailCollection>;
+  store: TestStore;
   server: ServerCollection<typeof emailCollection>;
   hub: ServerCollectionHub<[typeof emailCollection]>;
   createPeer: (
@@ -139,7 +152,7 @@ export function setup(options: SetupOptions = {}): {
     accept?: (connection: ServerConnection<User>) => void,
   ) => Peer;
 } {
-  const store = new InMemoryStore({
+  const store = new TestStore({
     collection: emailCollection,
     initialData: options.initialData ?? exampleEmails,
   });

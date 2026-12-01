@@ -1,5 +1,5 @@
 import type { Collection } from '@collection/collection';
-import { randomId } from '@collection/inMemoryStore';
+import { randomId } from '@collection/randomId';
 import type {
   CollectionStore,
   StoreChange,

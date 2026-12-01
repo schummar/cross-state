@@ -89,8 +89,8 @@ describe('multiple nodes', () => {
     using _b = b.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    await a.client.update(createEmail(1, { subject: 'From A' }));
-    await b.client.update(createEmail(2, { subject: 'From B' }));
+    await a.client.put(createEmail(1, { subject: 'From A' }));
+    await b.client.put(createEmail(2, { subject: 'From B' }));
     await settle();
 
     expect(store.get('1')?.item.subject).toBe('From A');
@@ -194,7 +194,7 @@ describe('multiple nodes', () => {
     // Node B has not heard of this change yet
     await nodeA.put(createEmail(2, { subject: 'From A' }));
 
-    void b.client.update(createEmail(1, { subject: 'Mine' }));
+    void b.client.put(createEmail(1, { subject: 'Mine' }));
     await settle();
     expect(b.client.pending).toHaveLength(1);
     expect(b.client.getItem('1')?.subject).toBe('Mine');

@@ -62,7 +62,7 @@ async function simulate(seed: string, steps: number, serverOptions = {}, slowSto
     const action = int(100);
 
     if (action < 25) {
-      void actor.peer.client.update(randomEmail());
+      void actor.peer.client.put(randomEmail());
     } else if (action < 35) {
       void actor.peer.client.delete(String(int(30)));
     } else if (action < 50) {

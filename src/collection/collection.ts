@@ -1,6 +1,8 @@
 import type { Filter } from '@collection/filter';
 import type { StandardSchemaV1 } from '@collection/standardSchema';
 
+export type AuthorizeAll = 'allow-all' | 'disallow-all';
+
 export interface WriteAuthorization<TItem> {
   /** The currently stored item. null if it is about to be created. */
   oldItem: TItem | null;
@@ -28,16 +30,20 @@ export interface Collection<
   /** Name of the field that identifies an item */
   id: TId;
   /**
-   * Restricts what a user can read: Users only ever get items that match the returned filter - in addition to what they ask for.
-   * Return true to allow everything and false to allow nothing. Runs on the server only.
-   * By default, everything can be read.
+   * Decides what a user can read. Runs on the server only.
+   * - 'allow-all' (default): Everything can be read.
+   * - 'disallow-all': Nothing can be read.
+   * - A function that returns a filter for the user: They only ever get items that match it - in addition to what they ask for.
+   *   It may also return true to allow everything and false to allow nothing for that user.
    */
-  auth?: (user: TUser) => Filter<TItem> | boolean;
+  authorizeRead?: AuthorizeAll | ((user: TUser) => Filter<TItem> | boolean);
   /**
-   * Decides whether a user may create, change or delete an item. Runs on the server only.
-   * By default, clients can't write anything. Set to false to turn off the check and allow every write.
+   * Decides what a user can create, change or delete. Runs on the server only. Writes by the server itself are never checked.
+   * - 'disallow-all' (default): Clients can't write anything.
+   * - 'allow-all': Clients can write everything.
+   * - A function that decides for each write.
    */
-  authorizeWrite?: false | ((change: WriteAuthorization<TItem>, user: TUser) => boolean);
+  authorizeWrite?: AuthorizeAll | ((change: WriteAuthorization<TItem>, user: TUser) => boolean);
 }
 
 export function createCollection<

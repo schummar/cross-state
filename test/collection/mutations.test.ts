@@ -29,7 +29,7 @@ describe('optimistic updates', () => {
     await settle();
     listener.mockClear();
 
-    void peer.client.update(createEmail(1, { subject: 'Updated' }));
+    void peer.client.put(createEmail(1, { subject: 'Updated' }));
 
     expect(peer.client.getItem('1')?.subject).toBe('Updated');
     expect(query.get().items.find((x) => x.id === '1')?.subject).toBe('Updated');
@@ -60,7 +60,7 @@ describe('optimistic updates', () => {
     using _2 = others.subscribe(() => undefined);
     await settle();
 
-    void peer.client.update(createEmail(4));
+    void peer.client.put(createEmail(4));
 
     expect(ids(mine.get().items)).toEqual(['1', '3', '4']);
     expect(ids(others.get().items)).toEqual(['2']);
@@ -75,7 +75,7 @@ describe('optimistic updates', () => {
     using _2 = others.subscribe(() => undefined);
     await settle();
 
-    void peer.client.update(createEmail(1, { userId: '2' }));
+    void peer.client.put(createEmail(1, { userId: '2' }));
 
     expect(ids(mine.get().items)).toEqual(['3']);
     expect(ids(others.get().items)).toEqual(['1', '2']);
@@ -91,7 +91,7 @@ describe('optimistic updates', () => {
     peer.clear();
 
     const updated = createEmail(1, { subject: 'Updated' });
-    await peer.client.update(updated);
+    await peer.client.put(updated);
     await settle();
 
     expect(store.get('1')).toEqual({ item: updated, v: 4 });
@@ -140,7 +140,7 @@ describe('optimistic updates', () => {
     );
     await settle();
 
-    await peer.client.update(createEmail(1, { subject: 'Updated' }));
+    await peer.client.put(createEmail(1, { subject: 'Updated' }));
     await settle();
 
     expect(subjects).toEqual([undefined, 'Hello 1', 'Updated']);
@@ -154,7 +154,7 @@ describe('optimistic updates', () => {
     await vi.waitFor(() => expect(query.get().status).toBe('synced'));
 
     await server.put(createEmail(1, { subject: 'From server' }));
-    void peer.client.update(createEmail(1, { subject: 'Local' }));
+    void peer.client.put(createEmail(1, { subject: 'Local' }));
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     // The server's change has arrived, the confirmation has not
@@ -172,10 +172,10 @@ describe('optimistic updates', () => {
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    void peer.client.update(createEmail(1, { subject: 'a' }));
+    void peer.client.put(createEmail(1, { subject: 'a' }));
     void peer.client.delete('1');
-    void peer.client.update(createEmail(1, { subject: 'b' }));
-    const last = peer.client.update(createEmail(1, { subject: 'c' }));
+    void peer.client.put(createEmail(1, { subject: 'b' }));
+    const last = peer.client.put(createEmail(1, { subject: 'c' }));
 
     expect(peer.client.getItem('1')?.subject).toBe('c');
     expect(peer.client.pending).toHaveLength(4);
@@ -196,8 +196,8 @@ describe('optimistic updates', () => {
     using _2 = peer2.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    void peer1.client.update(createEmail(1, { subject: 'First' }));
-    void peer2.client.update(createEmail(1, { subject: 'Second' }));
+    void peer1.client.put(createEmail(1, { subject: 'First' }));
+    void peer2.client.put(createEmail(1, { subject: 'Second' }));
 
     expect(peer1.client.getItem('1')?.subject).toBe('First');
     expect(peer2.client.getItem('1')?.subject).toBe('Second');
@@ -215,7 +215,7 @@ describe('optimistic updates', () => {
     using _ = peer.client.getQuery({ userId: '1' }).subscribe(() => undefined);
     await settle();
 
-    const promise = peer.client.update(createEmail(9, { userId: '2' }));
+    const promise = peer.client.put(createEmail(9, { userId: '2' }));
     expect(peer.client.getItem('9')).toBeDefined();
 
     await promise;
@@ -258,7 +258,7 @@ describe('rejected mutations', () => {
 
     // Trying to hand over an email to another user
     const item = createEmail(1, { userId: '2' });
-    const promise = client.update(item);
+    const promise = client.put(item);
     expect(client.getItem('1')?.userId).toBe('2');
 
     await expect(promise).rejects.toThrow(CollectionRejectError);
@@ -283,7 +283,7 @@ describe('rejected mutations', () => {
     const { createPeer, store } = setupPrivate();
     const { client } = createPeer(alice);
 
-    await expect(client.update(createEmail(2, { userId: '1' }))).rejects.toMatchObject({
+    await expect(client.put(createEmail(2, { userId: '1' }))).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
     await expect(client.delete('2')).rejects.toMatchObject({
@@ -300,7 +300,7 @@ describe('rejected mutations', () => {
     using __ = client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    await client.update(createEmail(1, { userId: '2' }));
+    await client.put(createEmail(1, { userId: '2' }));
     await settle();
     expect(ids(reader.items)).toEqual(['3']);
 
@@ -314,7 +314,7 @@ describe('rejected mutations', () => {
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    const promise = peer.client.update({ id: '1', subject: 42 } as any);
+    const promise = peer.client.put({ id: '1', subject: 42 } as any);
 
     await expect(promise).rejects.toMatchObject({
       rejection: { reason: 'invalid', message: expect.any(String) },
@@ -329,7 +329,7 @@ describe('rejected mutations', () => {
     const unhandled = vi.fn();
     process.on('unhandledRejection', unhandled);
 
-    void peer.client.update({ id: '1', subject: 42 } as any);
+    void peer.client.put({ id: '1', subject: 42 } as any);
     await settle();
     await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -345,7 +345,7 @@ describe('rejected mutations', () => {
       throw new Error('disk full');
     });
 
-    await expect(peer.client.update(createEmail(1))).rejects.toMatchObject({
+    await expect(peer.client.put(createEmail(1))).rejects.toMatchObject({
       rejection: { reason: 'error' },
     });
     expect(error).toHaveBeenCalled();
@@ -356,8 +356,8 @@ describe('rejected mutations', () => {
     const { createPeer, store } = setup();
     const peer = createPeer();
 
-    await expect(peer.client.update({ id: '1' } as any)).rejects.toThrow();
-    await peer.client.update(createEmail(1, { subject: 'Valid' }));
+    await expect(peer.client.put({ id: '1' } as any)).rejects.toThrow();
+    await peer.client.put(createEmail(1, { subject: 'Valid' }));
 
     expect(store.get('1')?.item.subject).toBe('Valid');
   });
@@ -386,16 +386,24 @@ describe('write authorization', () => {
     const { store, client } = setupWith(undefined);
 
     expect(await client.get({})).toEqual(exampleEmails);
-    await expect(client.update(createEmail(1, { subject: 'Nope' }))).rejects.toMatchObject({
+    await expect(client.put(createEmail(1, { subject: 'Nope' }))).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
-    await expect(client.update(createEmail(9))).rejects.toMatchObject({
+    await expect(client.put(createEmail(9))).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
     await expect(client.delete('1')).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
     expect(store.list({}, null).map((x) => x.item)).toEqual(exampleEmails);
+  });
+
+  test("'disallow-all' is the same as the default", async () => {
+    const { client } = setupWith('disallow-all');
+
+    await expect(client.put(createEmail(9))).rejects.toMatchObject({
+      rejection: { reason: 'forbidden' },
+    });
   });
 
   test('the server itself can always write', async () => {
@@ -409,10 +417,10 @@ describe('write authorization', () => {
     expect(client.getItem('1')?.subject).toBe('By server');
   });
 
-  test('authorizeWrite: false turns off the check', async () => {
-    const { store, client } = setupWith(false);
+  test("authorizeWrite: 'allow-all' turns off the check", async () => {
+    const { store, client } = setupWith('allow-all');
 
-    await client.update(createEmail(1, { subject: 'Yes' }));
+    await client.put(createEmail(1, { subject: 'Yes' }));
     await client.delete('2');
 
     expect(store.get('1')?.item.subject).toBe('Yes');
@@ -425,8 +433,8 @@ describe('write authorization', () => {
     );
     const { client } = setupWith(authorizeWrite);
 
-    await client.update(createEmail(1, { subject: 'Allowed' }));
-    await expect(client.update(createEmail(1, { subject: 'Forbidden' }))).rejects.toThrow();
+    await client.put(createEmail(1, { subject: 'Allowed' }));
+    await expect(client.put(createEmail(1, { subject: 'Forbidden' }))).rejects.toThrow();
     await client.delete('2');
 
     expect(authorizeWrite.mock.calls).toEqual([
@@ -454,7 +462,7 @@ describe('write policy "rejectStale"', () => {
     await vi.waitFor(() => expect(peer.client.items).toHaveLength(3));
 
     await server.put(createEmail(1, { subject: 'From server' }));
-    const promise = peer.client.update(createEmail(1, { subject: 'Local' }));
+    const promise = peer.client.put(createEmail(1, { subject: 'Local' }));
 
     await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
     expect(store.get('1')?.item.subject).toBe('From server');
@@ -467,10 +475,10 @@ describe('write policy "rejectStale"', () => {
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    await peer.client.update(createEmail(1, { subject: 'a' }));
+    await peer.client.put(createEmail(1, { subject: 'a' }));
     await settle();
-    await peer.client.update(createEmail(1, { subject: 'b' }));
-    await peer.client.update(createEmail(8));
+    await peer.client.put(createEmail(1, { subject: 'b' }));
+    await peer.client.put(createEmail(8));
     await peer.client.delete('2');
 
     expect(store.get('1')?.item.subject).toBe('b');
@@ -483,7 +491,7 @@ describe('write policy "rejectStale"', () => {
     const peer = createPeer();
 
     // The client does not know the item, so it assumes that it creates it
-    await expect(peer.client.update(createEmail(1))).rejects.toMatchObject({
+    await expect(peer.client.put(createEmail(1))).rejects.toMatchObject({
       rejection: { reason: 'conflict' },
     });
   });
@@ -499,8 +507,8 @@ describe('offline', () => {
     peer.link.disconnect();
     peer.clear();
 
-    const promise1 = peer.client.update(createEmail(1, { subject: 'Offline' }));
-    const promise2 = peer.client.update(createEmail(4));
+    const promise1 = peer.client.put(createEmail(1, { subject: 'Offline' }));
+    const promise2 = peer.client.put(createEmail(4));
     const promise3 = peer.client.delete('2');
     await settle();
 
@@ -528,7 +536,7 @@ describe('offline', () => {
     await settle();
     peer.link.disconnect();
 
-    void peer.client.update(createEmail(1, { subject: 'Offline' }));
+    void peer.client.put(createEmail(1, { subject: 'Offline' }));
     await server.put(createEmail(1, { subject: 'Server' }));
     await server.put(createEmail(3, { subject: 'Server' }));
     peer.link.connect();
@@ -551,7 +559,7 @@ describe('offline', () => {
       peer.link.disconnect();
       return put(...args);
     });
-    const promise = peer.client.update(createEmail(1, { subject: 'Mine' }));
+    const promise = peer.client.put(createEmail(1, { subject: 'Mine' }));
     await settle();
     spy.mockRestore();
     expect(store.get('1')?.item.subject).toBe('Mine');
@@ -577,7 +585,7 @@ describe('offline', () => {
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
 
-    const promise = peer.client.update(createEmail(1, { subject: 'Mine' }));
+    const promise = peer.client.put(createEmail(1, { subject: 'Mine' }));
     peer.link.disconnect();
     await settle();
     expect(store.get('1')?.item.subject).toBe('Hello 1');
@@ -594,7 +602,7 @@ describe('offline', () => {
     peer.link.disconnect();
 
     for (let index = 0; index < 20; index++) {
-      void peer.client.update(createEmail(1, { subject: `Version ${index}` }));
+      void peer.client.put(createEmail(1, { subject: `Version ${index}` }));
     }
 
     peer.link.connect();

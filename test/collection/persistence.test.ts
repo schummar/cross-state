@@ -132,9 +132,9 @@ describe.each([
     const first = await synced(storage, context);
     first.link.disconnect();
 
-    void first.client.update(createEmail(1, { subject: 'Offline 1' }));
-    void first.client.update(createEmail(1, { subject: 'Offline 2' }));
-    void first.client.update(createEmail(4));
+    void first.client.put(createEmail(1, { subject: 'Offline 1' }));
+    void first.client.put(createEmail(1, { subject: 'Offline 2' }));
+    void first.client.put(createEmail(4));
     void first.client.delete('2');
     await first.client.flushStorage();
     first.client.dispose();
@@ -152,7 +152,7 @@ describe.each([
     expect(context.store.get('1')?.item.subject).toBe('Hello 1');
 
     // New changes are queued behind the old ones
-    void peer.client.update(createEmail(1, { subject: 'Offline 3' }));
+    void peer.client.put(createEmail(1, { subject: 'Offline 3' }));
 
     peer.clear();
     peer.link.connect();
@@ -174,11 +174,11 @@ describe.each([
     const context = setup();
     const first = await synced(storage, context);
     first.link.disconnect();
-    void first.client.update(createEmail(1, { subject: 'Old session' }));
+    void first.client.put(createEmail(1, { subject: 'Old session' }));
     await first.client.flushStorage();
 
     const peer = context.createPeer(undefined, { storage });
-    void peer.client.update(createEmail(1, { subject: 'New session' }));
+    void peer.client.put(createEmail(1, { subject: 'New session' }));
     await vi.waitFor(() => expect(peer.client.pending).toEqual([]));
 
     expect(peer.sentOps('put').map((x: any) => x[2].subject)).toEqual([
@@ -193,7 +193,7 @@ describe.each([
     const context = setup();
     const peer = await synced(storage, context);
 
-    await expect(peer.client.update({ id: '1' } as any)).rejects.toThrow();
+    await expect(peer.client.put({ id: '1' } as any)).rejects.toThrow();
     await peer.client.flushStorage();
 
     expect(Array.from(storage.items.keys()).filter((key) => key.includes(':out:'))).toEqual([]);
@@ -278,7 +278,7 @@ describe('storage failures', () => {
 
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     expect(await peer.client.get({})).toEqual(exampleEmails);
-    await peer.client.update(createEmail(1, { subject: 'Updated' }));
+    await peer.client.put(createEmail(1, { subject: 'Updated' }));
     await settle();
 
     expect(peer.client.getItem('1')?.subject).toBe('Updated');

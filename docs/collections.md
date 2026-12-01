@@ -46,7 +46,7 @@ export const todos = createCollection({
   domain: 'todos', // unique name, used to route messages
   schema: Todo,
   id: 'id', // the field that identifies an item
-  authorizeWrite: false, // let everybody write - see "Authorization" for real rules
+  authorizeWrite: 'allow-all', // let everybody write - see "Authorization" for real rules
 });
 ```
 
@@ -101,12 +101,12 @@ The connection reconnects on its own, with an increasing delay (`reconnectDelay`
 import { useCollection } from 'cross-state/collection/react';
 
 function OpenTodos({ userId }: { userId: string }) {
-  const open = useCollection(todoClient, { query: { userId, done: false } });
+  const open = useCollection(todoClient, { userId, done: false });
 
   return (
     <ul>
       {open.map((todo) => (
-        <li key={todo.id} onClick={() => todoClient.update({ ...todo, done: true })}>
+        <li key={todo.id} onClick={() => todoClient.put({ ...todo, done: true })}>
           {todo.title}
         </li>
       ))}
@@ -191,7 +191,7 @@ A query describes _which_ items you want, not their order or number. Sort and sl
 import { useCollectionQuery } from 'cross-state/collection/react';
 
 const { items, status, isSyncing, isInitialized, error } = useCollectionQuery(todoClient, {
-  query: { done: false },
+  done: false,
 });
 ```
 
@@ -218,7 +218,7 @@ client.pending; // writes that are not confirmed yet
 ## Writes
 
 ```ts
-client.update({ id: '42', userId: '1', title: 'Buy milk', done: false }); // create or replace
+client.put({ id: '42', userId: '1', title: 'Buy milk', done: false }); // create or replace
 client.delete('42');
 ```
 
@@ -228,7 +228,7 @@ Both are optimistic: The change shows up in all local queries immediately. The s
 import { CollectionRejectError } from 'cross-state/collection';
 
 try {
-  await client.update(todo); // resolves when the server has confirmed
+  await client.put(todo); // resolves when the server has confirmed
 } catch (error) {
   if (error instanceof CollectionRejectError) {
     error.rejection.reason; // 'invalid' | 'forbidden' | 'conflict' | 'error'
@@ -286,7 +286,7 @@ export const todos = createCollection({
   id: 'id',
 
   // What a user can read: a filter that is added to every query
-  auth: (user: User) => (user.isAdmin ? true : { userId: user.id }),
+  authorizeRead: (user: User) => (user.isAdmin ? true : { userId: user.id }),
 
   // What a user can write
   authorizeWrite: ({ oldItem, newItem }, user: User) =>
@@ -297,9 +297,9 @@ export const todos = createCollection({
 
 The user is whatever you pass to the connection: `new WebSocketServerConnection(socket, user)`.
 
-**Reading.** `auth` returns a filter. Users only ever get items that match it, whatever they ask for - including live changes. If a todo is handed over to somebody else, it disappears for the previous owner and appears for the new one. Return `true` to allow everything and `false` to allow nothing. Without `auth`, everything can be read.
+**Reading.** `authorizeRead` returns a filter for the user. Users only ever get items that match it, whatever they ask for - including live changes. If a todo is handed over to somebody else, it disappears for the previous owner and appears for the new one. The function may also return `true` to allow everything and `false` to allow nothing for that user. Instead of a function, `'allow-all'` (the default) and `'disallow-all'` set the rule for everybody.
 
-**Writing.** Without `authorizeWrite`, clients can not write at all. The function gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `authorizeWrite: false` turns the check off and allows every write.
+**Writing.** The default is `'disallow-all'`: clients can not write at all. A function decides per write. It gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `'allow-all'` lets every client write everything.
 
 ### Filter validation
 
@@ -359,6 +359,14 @@ createClientCollection({
 | `retention`  | `{ days: 7 }`                      | how long data of queries that are not used anymore is kept |
 
 `await client.ready` resolves when persisted data has been loaded, `await client.flushStorage()` when everything has been written.
+
+To show whether the client is online, subscribe to its connection state. It is a regular store:
+
+```tsx
+import { useStore } from 'cross-state/react';
+
+const isConnected = useStore(todoClient.isConnected);
+```
 
 ## Staying consistent
 
@@ -550,7 +558,7 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 ## Current limitations
 
 - **No sorting or limits in queries.** Sort and slice on the client.
-- **No partial updates.** `update` replaces the whole item.
+- **No partial updates.** `put` replaces the whole item.
 - **Items stay in memory** for the lifetime of a client, also after their queries have ended. Persisted data is cleaned up on load (`retention`).
 - **Each query filters all local items** when something changes. Fine for thousands of items, not tuned for hundreds of thousands.
 - **The server checks every subscription for every change.** Equal queries of different connections are only evaluated once, but there is no index of subscriptions yet.

@@ -4,7 +4,22 @@ export * from '@collection/client';
 export * from '@collection/collection';
 export * from '@collection/connection';
 export * from '@collection/directConnection';
-export * from '@collection/filter';
+export {
+  andFilters,
+  defineFilter,
+  InvalidFilterError,
+  matchesFilter,
+  validateFilter,
+} from '@collection/filter';
+export type {
+  FieldFilter,
+  Filter,
+  FilterInput,
+  FilterOperators,
+  FilterPathValue,
+  FilterValue,
+  ValidFilter,
+} from '@collection/filter';
 export * from '@collection/filterSchema';
 export * from '@collection/inMemoryStore';
 export * from '@collection/server';

@@ -11,7 +11,6 @@ import {
   type DigestEntry,
 } from '@collection/digest';
 import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
-import { randomId } from '@collection/inMemoryStore';
 import MatchCache from '@collection/matchCache';
 import type {
   CollectionDownMessage,
@@ -22,6 +21,7 @@ import type {
   MutationId,
   RejectReason,
 } from '@collection/protocol';
+import { randomId } from '@collection/randomId';
 import {
   isConflict,
   type CollectionStore,
@@ -73,7 +73,7 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
 interface QueryState<TCollection extends Collection> {
   /** The key the client has chosen for this subscription */
   key: string;
-  /** The query after auth has been applied */
+  /** The query after read authorization has been applied */
   query: GetParam<TCollection, 'query'>;
   /** Identifies the effective query. Equal queries of different connections share match results. */
   hash: string;
@@ -354,7 +354,11 @@ export class ServerCollection<TCollection extends Collection> {
       return;
     }
 
-    const allowed = collection.auth ? collection.auth(connection.user) : true;
+    const { authorizeRead = 'allow-all' } = collection;
+    const allowed =
+      typeof authorizeRead === 'function'
+        ? authorizeRead(connection.user)
+        : authorizeRead === 'allow-all';
 
     if (allowed === false) {
       this.send(connection, [['error', key, 'Forbidden']]);
@@ -742,14 +746,11 @@ export class ServerCollection<TCollection extends Collection> {
     oldItem: GetParam<TCollection, 'item'> | null,
     newItem: GetParam<TCollection, 'item'> | null,
   ): boolean {
-    const { authorizeWrite } = this.options.collection;
+    const { authorizeWrite = 'disallow-all' } = this.options.collection;
 
-    if (authorizeWrite === false) {
-      return true;
-    }
-
-    // Without a rule, clients can't write at all
-    return authorizeWrite?.({ oldItem, newItem }, connection.user) ?? false;
+    return typeof authorizeWrite === 'function'
+      ? authorizeWrite({ oldItem, newItem }, connection.user)
+      : authorizeWrite === 'allow-all';
   }
 
   protected trackMutation([clientId, n]: MutationId): void {

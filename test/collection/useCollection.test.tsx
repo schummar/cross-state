@@ -10,7 +10,7 @@ describe('useCollection', () => {
     const renders = vi.fn();
 
     function Component() {
-      const emails = useCollection(client, { query: { userId: '1' } });
+      const emails = useCollection(client, { userId: '1' });
       renders(emails.length);
 
       return <div data-testid="div">{emails.map((email) => email.subject).join(',')}</div>;
@@ -31,7 +31,7 @@ describe('useCollection', () => {
     expect(div.textContent).toBe('Updated,Hello 3');
 
     act(() => {
-      void client.update(createEmail(4, { subject: 'Local' }));
+      void client.put(createEmail(4, { subject: 'Local' }));
     });
     expect(div.textContent).toBe('Updated,Hello 3,Local');
 
@@ -45,7 +45,7 @@ describe('useCollection', () => {
     const states: string[] = [];
 
     function Component() {
-      const { status, isSyncing, items } = useCollectionQuery(peer.client, { query: {} });
+      const { status, isSyncing, items } = useCollectionQuery(peer.client, {});
       states.push(`${status}:${isSyncing}:${items.length}`);
       return null;
     }
@@ -73,7 +73,7 @@ describe('useCollection', () => {
     const peer = createPeer();
 
     function Component() {
-      useCollection(peer.client, { query: {} });
+      useCollection(peer.client, {});
       return null;
     }
 
@@ -91,7 +91,7 @@ describe('useCollection', () => {
     const peer = createPeer();
 
     function Component() {
-      return <span>{useCollection(peer.client, { query: {} }).length}</span>;
+      return <span>{useCollection(peer.client, {}).length}</span>;
     }
 
     render(

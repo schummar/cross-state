@@ -413,6 +413,19 @@ describe('interrupted syncs', () => {
     expect(peer.receivedOps('init')).toHaveLength(1);
   });
 
+  test('the client exposes the connection state as a store', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const states: boolean[] = [];
+    using _ = peer.client.isConnected.subscribe((isConnected) => states.push(isConnected));
+
+    peer.link.disconnect();
+    peer.link.connect();
+    peer.link.disconnect();
+
+    expect(states).toEqual([true, false, true, false]);
+  });
+
   test('going offline while offline or online while online does nothing', async () => {
     const { createPeer } = setup();
     const peer = createPeer();

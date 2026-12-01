@@ -1,5 +1,6 @@
 import type { Collection } from '@collection/collection';
 import { matchesUntyped } from '@collection/filter';
+import { randomId } from '@collection/randomId';
 import {
   type CollectionStore,
   type StoreChange,
@@ -15,10 +16,6 @@ export interface InMemoryStoreOptions<TCollection extends Collection> {
   collection: TCollection;
   initialData?: readonly GetParam<TCollection, 'item'>[];
   epoch?: string;
-}
-
-export function randomId(): string {
-  return Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
 }
 
 /** Keeps all items in memory. Can be shared by multiple server collections (nodes) of the same process. */
@@ -97,16 +94,5 @@ export class InMemoryStore<
     this.data.delete(key);
 
     return { seq: ++this.seq, id, old, new: null };
-  }
-
-  /** Simulate another process changing the data behind the back of all servers: No new version, no notification. */
-  tamper(item: GetParam<TCollection, 'item'> | null, id?: GetIdType<TCollection>): void {
-    if (item === null) {
-      this.data.delete(this.key(id as GetIdType<TCollection>));
-      return;
-    }
-
-    const key = this.key((item as any)[this.options.collection.id]);
-    this.data.set(key, { item, v: this.data.get(key)?.v ?? 0 });
   }
 }

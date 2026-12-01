@@ -173,7 +173,7 @@ describe('end to end via WebSocket', () => {
     await synced(...queries);
 
     const email = createEmail(4, { userId: '1', modifiedOn: new Date('2026-02-01T10:00:00Z') });
-    await a.emails.update(email);
+    await a.emails.put(email);
 
     await vi.waitFor(() => expect(c.emails.getItem('4')).toEqual(email));
     expect(server.emailStore.get('4')?.item).toEqual(email);
@@ -192,10 +192,10 @@ describe('end to end via WebSocket', () => {
     const query = watch(a.emails);
     await synced(query);
 
-    await expect(a.emails.update(createEmail(2, { userId: '2' }))).rejects.toMatchObject({
+    await expect(a.emails.put(createEmail(2, { userId: '2' }))).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
-    await expect(a.emails.update({ id: 'x' } as any)).rejects.toMatchObject({
+    await expect(a.emails.put({ id: 'x' } as any)).rejects.toMatchObject({
       rejection: { reason: 'invalid' },
     });
 
@@ -245,9 +245,9 @@ describe('end to end via WebSocket', () => {
     a.connection.reconnect();
     await vi.waitFor(() => expect(a.connection.isConnected).toBe(false));
 
-    const promise = a.emails.update(createEmail(1, { subject: 'Offline' }));
+    const promise = a.emails.put(createEmail(1, { subject: 'Offline' }));
     void a.emails.delete('3');
-    await c.emails.update(createEmail(5, { userId: '1' }));
+    await c.emails.put(createEmail(5, { userId: '1' }));
     expect(ids(queryA.get().items)).toEqual(['1']);
     expect(server.emailStore.get('1')?.item.subject).toBe('Hello 1');
 

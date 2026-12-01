@@ -413,7 +413,7 @@ describe('collections on top of MongoDB', () => {
     expect(ids(a.query.get().items)).toEqual(['1', '2', '3']);
 
     const updated = createEmail(1, { subject: 'Updated' });
-    await a.client.update(updated);
+    await a.client.put(updated);
     await vi.waitFor(() => expect(b.client.getItem('1')).toEqual(updated));
     expect((await store.get('1'))?.item).toEqual(updated);
 
@@ -431,7 +431,7 @@ describe('collections on top of MongoDB', () => {
     const b = createPeer(serverB);
     await synced(a, b);
 
-    await a.client.update(createEmail(4, { subject: 'From A' }));
+    await a.client.put(createEmail(4, { subject: 'From A' }));
     await serverB.put(createEmail(1, { subject: 'From B' }));
     await serverA.delete('2');
 
@@ -486,16 +486,16 @@ describe('collections on top of MongoDB', () => {
     const b = createPeer(createServer());
     await synced(a, b);
 
-    await a.client.update(createEmail(1, { subject: 'First' }));
+    await a.client.put(createEmail(1, { subject: 'First' }));
     await vi.waitFor(() => expect(b.client.getItem('1')?.subject).toBe('First'));
-    await b.client.update(createEmail(1, { subject: 'Second' }));
+    await b.client.put(createEmail(1, { subject: 'Second' }));
 
     // A has not heard of the second change yet when it writes again
     const stale = createPeer(createServer());
     await synced(stale);
     stale.link.disconnect();
-    await a.client.update(createEmail(1, { subject: 'Third' })).catch(() => undefined);
-    const promise = stale.client.update(createEmail(1, { subject: 'Stale' }));
+    await a.client.put(createEmail(1, { subject: 'Third' })).catch(() => undefined);
+    const promise = stale.client.put(createEmail(1, { subject: 'Stale' }));
     stale.link.connect();
 
     await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
@@ -624,7 +624,7 @@ describe('convergence with MongoDB', () => {
         const action = int(100);
 
         if (action < 30) {
-          void peer.client.update(randomEmail()).catch(() => undefined);
+          void peer.client.put(randomEmail()).catch(() => undefined);
         } else if (action < 40) {
           void peer.client.delete(String(int(15))).catch(() => undefined);
         } else if (action < 55) {
