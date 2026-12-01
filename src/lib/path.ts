@@ -218,13 +218,12 @@ type WildcardStep<T, S, Form> = T extends Leaf
           ? S extends '*'
             ? [T[string]]
             : never
-          :
-              | (S extends '*'
-                  ? [GetKeys<T>] extends [never]
-                    ? never
-                    : [T[T extends Array_ ? number : keyof T]]
-                  : never)
-              | StepIntoKeys<T, S, GetKeys<T>, Form>
+          : | (S extends '*'
+                ? [GetKeys<T>] extends [never]
+                  ? never
+                  : [T[T extends Array_ ? number : keyof T]]
+                : never)
+            | StepIntoKeys<T, S, GetKeys<T>, Form>
         : never;
 
 type Step<Mode, T, S, Last, Form> = Mode extends 'settable'

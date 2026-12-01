@@ -272,7 +272,7 @@ function createFormCore<TDraft, TOriginal extends TDraft>({
   const updateValidity: UpdateValidity = (
     errors,
     buttonElement,
-    { onlyUnseen, skipIfUnchanged } = {},
+    { onlyUnseen, skipIfUnchanged }: Parameters<UpdateValidity>[2] = {},
   ) => {
     const formElement = formRef.current;
     if (!formElement) {
