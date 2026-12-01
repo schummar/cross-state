@@ -192,7 +192,7 @@ export class Store<T> {
     let isSetup = false;
     let previousValue: { value: T } | undefined;
 
-    let innerListener = () => {
+    const notifyListener = () => {
       if (!isSetup) {
         return;
       }
@@ -217,10 +217,12 @@ export class Store<T> {
       }
     };
 
+    let innerListener = notifyListener;
+
     if (throttleOption) {
-      innerListener = throttle(innerListener, throttleOption);
+      innerListener = throttle(notifyListener, throttleOption);
     } else if (debounceOption) {
-      innerListener = debounce(innerListener, debounceOption);
+      innerListener = debounce(notifyListener, debounceOption);
     }
 
     const listeners = passive ? this.passiveListeners : this.activeListeners;
@@ -239,16 +241,20 @@ export class Store<T> {
     isSetup = true;
 
     if (runNow) {
-      innerListener();
-
-      if (
+      // With `waitOnRunNow: false`, only changes are debounced, not the initial call.
+      const runImmediately =
+        innerListener !== notifyListener &&
         !throttleOption &&
         typeof debounceOption === 'object' &&
         'waitOnRunNow' in debounceOption &&
-        debounceOption.waitOnRunNow === false &&
-        'flush' in innerListener
-      ) {
-        (innerListener as { flush: () => void }).flush();
+        debounceOption.waitOnRunNow === false;
+
+      if (runImmediately) {
+        // Drop debounce work queued while subscribing (e.g. by an activation effect), like a flush would.
+        (innerListener as ReturnType<typeof debounce>).cancel();
+        notifyListener();
+      } else {
+        innerListener();
       }
     } else {
       previousValue = passive
