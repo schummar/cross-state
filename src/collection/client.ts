@@ -1,4 +1,10 @@
-import { ClientStorage, type StoredMeta, type StoredMutation } from '@collection/clientStorage';
+import {
+  ClientStorage,
+  type StoredItem,
+  type StoredMeta,
+  type StoredMutation,
+  type StoredQuery,
+} from '@collection/clientStorage';
 import type { Collection } from '@collection/collection';
 import { type ClientConnection } from '@collection/connection';
 import {
@@ -61,6 +67,11 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    * @default { days: 7 }
    */
   retention?: Duration;
+  /** How long the items of queries that are not used anymore are kept in memory.
+   * After that, a query starts over when it is used again. Set to `Infinity` to keep everything for the lifetime of the client.
+   * @default { minutes: 5 }
+   */
+  memoryRetention?: Duration;
   /** If set, all active queries are revalidated periodically. Detects changes that the server did not notice. */
   verifyInterval?: Duration;
   /** Called when the server refuses a mutation. The optimistic change has been rolled back at that point. */
@@ -88,9 +99,29 @@ export interface QueryState<TCollection extends Collection> {
 /** Version of items that have to be confirmed by the server again */
 const UNKNOWN_VERSION = -1;
 
+/** Items that only exist locally are listed after all others */
+const LOCAL_ORDER = Number.MAX_SAFE_INTEGER / 2;
+
 interface BaseRecord<TCollection extends Collection> {
   item: GetParam<TCollection, 'item'>;
   v: number;
+  /** Position among all items. Items keep it for as long as they exist. */
+  order: number;
+  /** The stored copy is marked as left behind, see `StoredOrphan`. */
+  orphan?: boolean;
+}
+
+/**
+ * An item that was dropped from memory, but is still in storage: Nothing keeps it up to date anymore.
+ * It carries the epoch its version belongs to, since it misses when versions are reset.
+ */
+interface StoredOrphan extends StoredItem {
+  orphan?: string;
+}
+
+/** A query whose items were dropped from memory. Its position is still valid for what is in storage. */
+interface StoredReleasedQuery extends StoredQuery {
+  released?: boolean;
 }
 
 interface PendingMutation<TCollection extends Collection> extends StoredMutation {
@@ -111,6 +142,12 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   /** Key of the current subscription on the server. Changes with every (re-)subscription, so late messages can be told apart. */
   wireKey?: string;
   generation = 0;
+  /** Keys of all items that match the query, maintained by the client. Undefined while the query is not tracked. */
+  members?: Set<string>;
+  /** Since when the query has no subscribers. Decides when its items are dropped from memory. */
+  idleSince: number = Date.now();
+  /** Items of the query were left behind in storage, when they were dropped from memory. */
+  released = false;
 
   constructor(
     public readonly client: ClientCollection<TCollection>,
@@ -118,16 +155,8 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
     public readonly query: GetParam<TCollection, 'query'>,
   ) {
     super((): QueryState<TCollection> => {
-      const items: GetParam<TCollection, 'item'>[] = [];
-
-      for (const item of client.values()) {
-        if (matchesUntyped(item, this.query)) {
-          items.push(item);
-        }
-      }
-
       return {
-        items,
+        items: client.itemsOf(this),
         isInitialized: this.status !== 'pending',
         status: this.status,
         isSyncing: this.isSyncing,
@@ -173,10 +202,19 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   protected q: Queue = queue();
   protected inFlight = 0;
   protected dirty: Set<CollQuery<TCollection>> = new Set();
+  protected nextOrder = 0;
+  /** Positions of items that only exist locally. Rebuilt when needed. */
+  protected localOrder?: Map<string, number>;
+  protected memoryRetention: number;
+  protected releaseTimer?: ReturnType<typeof setTimeout>;
+  protected disposed = false;
+  /** What is persisted for queries whose items were dropped from memory */
+  protected releasedQueries: Map<string, StoredReleasedQuery> = new Map();
 
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
     this.isConnected = new Store(connection.isConnected);
+    this.memoryRetention = calcDuration(options.memoryRetention ?? { minutes: 5 });
 
     this.cancels.push(
       connection.onMessage(collection.domain, (message) => {
@@ -223,6 +261,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   dispose(): void {
+    this.disposed = true;
+    clearTimeout(this.releaseTimer);
+
     for (const cancel of this.cancels) {
       cancel();
     }
@@ -260,6 +301,25 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         yield item;
       }
     }
+  }
+
+  /**
+   * The items of a query, in the same order as `values()`.
+   * @internal
+   */
+  itemsOf(collQuery: CollQuery<TCollection>): GetParam<TCollection, 'item'>[] {
+    const entries: [order: number, item: GetParam<TCollection, 'item'>][] = [];
+
+    for (const key of this.track(collQuery)) {
+      const item = this.view(key);
+
+      if (item !== undefined) {
+        entries.push([this.orderOf(key), item]);
+      }
+    }
+
+    // Mostly sorted already, which makes this cheap
+    return entries.sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
   }
 
   /** Get a locally known item. Does not fetch anything. */
@@ -397,6 +457,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     collQuery.isSyncing = false;
     collQuery.lastActive = Date.now();
+    collQuery.idleSince = Date.now();
 
     if (collQuery.status === 'synced') {
       collQuery.status = 'local';
@@ -404,6 +465,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.persistMeta();
     collQuery.invalidate();
+    this.scheduleRelease();
   }
 
   protected online(silent = false): void {
@@ -451,6 +513,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     collQuery.status = 'synced';
     collQuery.isSyncing = false;
     collQuery.lastActive = Date.now();
+    this.adopt(collQuery);
 
     if (!Array.from(this.wire.values()).some((other) => other.isSyncing)) {
       this.tombstones.clear();
@@ -610,11 +673,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           return;
         }
 
-        const before = this.view(mutation.key);
         this.outbox.splice(index, 1);
         this.storage?.setMutation(mutation, true);
         this.rebuildOverlay();
-        this.notify(before, this.view(mutation.key));
+        this.changed(mutation.key);
 
         if (op === 'ack') {
           mutation.resolve?.();
@@ -662,12 +724,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     for (const [key, record] of this.base) {
       record.v = UNKNOWN_VERSION;
-      this.storage?.setItem(key, record);
+      record.orphan = undefined;
+      this.storage?.setItem(key, { item: record.item, v: record.v });
     }
 
     for (const collQuery of this.queries.values()) {
       collQuery.cursor = null;
+      collQuery.released = false;
     }
+
+    // What was left behind in storage belongs to the old epoch. It is discarded when it is loaded.
+    this.releasedQueries.clear();
   }
 
   protected applyUpdate(item: GetParam<TCollection, 'item'>, v: number): void {
@@ -679,11 +746,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    const before = this.view(key);
-    this.base.set(key, { item, v });
+    this.base.set(key, { item, v, order: current?.order ?? this.nextOrder++ });
     this.tombstones.delete(key);
     this.storage?.setItem(key, { item, v });
-    this.notify(before, this.view(key), current?.item, item);
+    this.changed(key);
   }
 
   /**
@@ -705,10 +771,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    const before = this.view(key);
     this.base.delete(key);
     this.storage?.setItem(key, undefined);
-    this.notify(before, this.view(key), current.item);
+    this.changed(key);
   }
 
   protected applyDiff(
@@ -780,7 +845,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     payload: unknown,
   ): Promise<void> {
     const key = simpleHash(id);
-    const before = this.view(key);
 
     const mutation: PendingMutation<TCollection> = {
       clientId: this.clientId,
@@ -803,8 +867,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.outbox.push(mutation);
     this.overlay.set(key, type === 'put' ? (payload as GetParam<TCollection, 'item'>) : null);
+    this.localOrder = undefined;
     this.persistMutation(mutation);
-    this.notify(before, this.view(key));
+    this.changed(key);
     this.flushOutbox();
 
     return promise;
@@ -836,6 +901,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   protected rebuildOverlay(): void {
     this.overlay.clear();
+    this.localOrder = undefined;
 
     for (const mutation of this.outbox) {
       this.overlay.set(
@@ -856,11 +922,193 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     return this.base.get(key)?.item;
   }
 
-  /** Invalidate all queries that are affected by a change of the given states of an item. */
-  protected notify(...states: (GetParam<TCollection, 'item'> | undefined)[]): void {
+  /**
+   * The item with the given key has changed - or has appeared or disappeared.
+   * Updates the results of all queries. That takes one look at the item per query, no matter how many items there are.
+   */
+  protected changed(key: string): void {
+    const item = this.view(key);
+
     for (const collQuery of Array.from(this.queries.values())) {
-      if (states.some((item) => item !== undefined && matchesUntyped(item, collQuery.query))) {
+      const { members } = collQuery;
+
+      if (!members) {
+        // Nobody has asked for the result of this query so far. It will be calculated from scratch then.
+        continue;
+      }
+
+      const was = members.has(key);
+      const is = item !== undefined && matchesUntyped(item, collQuery.query);
+
+      if (is && !was) {
+        members.add(key);
+      } else if (was && !is) {
+        members.delete(key);
+      }
+
+      if (was || is) {
         this.touch(collQuery);
+      }
+    }
+  }
+
+  /** From now on, the result of the query is kept up to date with every change. */
+  protected track(collQuery: CollQuery<TCollection>): Set<string> {
+    if (!collQuery.members) {
+      const members = (collQuery.members = new Set<string>());
+
+      const add = (key: string) => {
+        const item = this.view(key);
+
+        if (item !== undefined && matchesUntyped(item, collQuery.query)) {
+          members.add(key);
+        }
+      };
+
+      for (const key of this.base.keys()) {
+        add(key);
+      }
+
+      for (const key of this.overlay.keys()) {
+        add(key);
+      }
+
+      // Now there is something in memory that can be freed again
+      if (!collQuery.isActive()) {
+        this.scheduleRelease();
+      }
+    }
+
+    return collQuery.members;
+  }
+
+  /** Where an item is listed: Server confirmed items in the order they arrived, then items that only exist locally. */
+  protected orderOf(key: string): number {
+    const record = this.base.get(key);
+
+    if (record) {
+      return record.order;
+    }
+
+    if (!this.localOrder) {
+      this.localOrder = new Map();
+
+      for (const localKey of this.overlay.keys()) {
+        this.localOrder.set(localKey, this.localOrder.size);
+      }
+    }
+
+    return LOCAL_ORDER + (this.localOrder.get(key) ?? 0);
+  }
+
+  ///////////////////////////////////////////////////////////////////////////////
+  // Memory
+  ///////////////////////////////////////////////////////////////////////////////
+
+  protected scheduleRelease(): void {
+    clearTimeout(this.releaseTimer);
+    this.releaseTimer = undefined;
+
+    if (this.disposed || !Number.isFinite(this.memoryRetention)) {
+      return;
+    }
+
+    let next = Number.POSITIVE_INFINITY;
+
+    for (const collQuery of this.queries.values()) {
+      if (!collQuery.isActive() && (collQuery.status !== 'pending' || collQuery.members)) {
+        next = Math.min(next, collQuery.idleSince + this.memoryRetention);
+      }
+    }
+
+    if (Number.isFinite(next)) {
+      const timer = setTimeout(() => this.release(), Math.max(0, next - Date.now()));
+      this.releaseTimer = timer;
+
+      // Don't keep a process alive just for this
+      const handle: unknown = timer;
+      if (typeof handle === 'object' && handle !== null && 'unref' in handle) {
+        (handle as { unref: () => void }).unref();
+      }
+    }
+  }
+
+  /**
+   * Forget queries that have not been used for a while - and with them all items that no other query needs.
+   * Such a query starts over when it is used again.
+   * What is in storage stays there: After a reload, the query is available from storage again.
+   */
+  protected release(): void {
+    const now = Date.now();
+    let released = false;
+
+    for (const collQuery of this.queries.values()) {
+      if (
+        collQuery.isActive() ||
+        collQuery.idleSince + this.memoryRetention > now ||
+        (collQuery.status === 'pending' && !collQuery.members)
+      ) {
+        continue;
+      }
+
+      if (this.storage && collQuery.cursor !== null) {
+        this.releasedQueries.set(collQuery.key, {
+          query: collQuery.query,
+          cursor: collQuery.cursor,
+          lastActive: collQuery.lastActive,
+          released: true,
+        });
+      }
+
+      collQuery.cursor = null;
+      collQuery.status = 'pending';
+      collQuery.error = undefined;
+      collQuery.released = false;
+      collQuery.members = undefined;
+      collQuery.invalidate();
+      released = true;
+    }
+
+    if (released) {
+      // Queries that still have something to show - or are about to
+      const retained = Array.from(this.queries.values())
+        .filter((collQuery) => collQuery.isActive() || collQuery.status !== 'pending')
+        .map((collQuery) => this.track(collQuery));
+
+      for (const [key, record] of this.base) {
+        if (this.overlay.has(key) || retained.some((members) => members.has(key))) {
+          continue;
+        }
+
+        this.base.delete(key);
+
+        if (this.storage && !record.orphan) {
+          const orphan: StoredOrphan = { item: record.item, v: record.v, orphan: this.epoch ?? '' };
+          this.storage.setItem(key, orphan);
+        }
+      }
+
+      this.persistMeta();
+    }
+
+    this.scheduleRelease();
+  }
+
+  /** A query is in sync with the server again. So is everything it has in memory - including what had been left behind in storage. */
+  protected adopt(collQuery: CollQuery<TCollection>): void {
+    this.releasedQueries.delete(collQuery.key);
+    collQuery.released = false;
+
+    if (!this.storage) {
+      return;
+    }
+
+    for (const key of this.track(collQuery)) {
+      const record = this.base.get(key);
+
+      if (record?.orphan) {
+        record.orphan = undefined;
+        this.storage.setItem(key, { item: record.item, v: record.v });
       }
     }
   }
@@ -876,16 +1124,22 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   protected persistMeta(): void {
     this.storage?.setMeta((): StoredMeta => {
-      return {
-        epoch: this.epoch,
-        queries: Array.from(this.queries.values())
-          .filter((collQuery) => collQuery.cursor !== null)
-          .map((collQuery) => ({
-            query: collQuery.query,
-            cursor: collQuery.cursor,
-            lastActive: collQuery.isActive() ? Date.now() : collQuery.lastActive,
-          })),
-      };
+      const queries: StoredReleasedQuery[] = Array.from(this.queries.values())
+        .filter((collQuery) => collQuery.cursor !== null)
+        .map((collQuery) => ({
+          query: collQuery.query,
+          cursor: collQuery.cursor,
+          lastActive: collQuery.isActive() ? Date.now() : collQuery.lastActive,
+          ...(collQuery.released ? { released: true } : {}),
+        }));
+
+      for (const [key, stored] of this.releasedQueries) {
+        if (this.queries.get(key)?.cursor == null) {
+          queries.push(stored);
+        }
+      }
+
+      return { epoch: this.epoch, queries };
     });
   }
 
@@ -893,9 +1147,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const { collection } = this.options;
     const threshold = Date.now() - calcDuration(this.options.retention ?? { days: 7 });
     const retained: GetParam<TCollection, 'query'>[] = [];
-    this.epoch ??= state.meta?.epoch;
+    const restoredQueries: CollQuery<TCollection>[] = [];
+    const storedEpoch = state.meta?.epoch;
+    this.epoch ??= storedEpoch;
 
-    for (const stored of state.meta?.queries ?? []) {
+    for (const stored of (state.meta?.queries ?? []) as StoredReleasedQuery[]) {
       if (stored.lastActive < threshold) {
         continue;
       }
@@ -903,12 +1159,14 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       const query = stored.query as GetParam<TCollection, 'query'>;
       retained.push(query);
       const collQuery = this.getQuery(query);
+      restoredQueries.push(collQuery);
 
       // Queries might have been used already, while the storage was still loading
       // If items are missing, positions can't be trusted: Everything is fetched again.
       if (collQuery.cursor === null && !state.isCorrupt) {
         collQuery.cursor = stored.cursor;
         collQuery.lastActive = stored.lastActive;
+        collQuery.released = !!stored.released;
       }
 
       if (collQuery.status === 'pending') {
@@ -916,14 +1174,29 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
     }
 
-    for (const [key, record] of state.items) {
+    for (const [key, record] of state.items as Map<string, StoredOrphan>) {
       const item = record.item as GetParam<TCollection, 'item'>;
+      const isOrphan = record.orphan !== undefined;
 
-      if (!retained.some((query) => matchesUntyped(item, query))) {
+      if (
+        !retained.some((query) => matchesUntyped(item, query)) ||
+        // Left behind before versions were reset: Its version means nothing anymore.
+        (isOrphan && record.orphan !== (storedEpoch ?? ''))
+      ) {
         // Not covered by any query anymore: Nothing keeps it up to date.
         this.storage?.setItem(key, undefined);
       } else if (!this.base.has(key)) {
-        this.base.set(key, { item, v: record.v });
+        this.base.set(key, { item, v: record.v, order: this.nextOrder++, orphan: isOrphan });
+
+        if (isOrphan) {
+          // The item has missed whatever happened after it was left behind.
+          // Queries that were in sync later would never find out. So they have to compare everything with the server.
+          for (const collQuery of restoredQueries) {
+            if (!collQuery.released && matchesUntyped(item, collQuery.query)) {
+              collQuery.cursor = null;
+            }
+          }
+        }
       }
     }
 
@@ -942,6 +1215,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.rebuildOverlay();
     this.loaded = true;
 
+    const now = Date.now();
+
+    for (const collQuery of this.queries.values()) {
+      // Results were calculated without the loaded items
+      collQuery.members = undefined;
+
+      if (!collQuery.isActive()) {
+        collQuery.idleSince = now;
+      }
+    }
+
     if (this.options.connection.isConnected) {
       this.online(true);
     }
@@ -949,6 +1233,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     for (const collQuery of this.queries.values()) {
       collQuery.invalidate();
     }
+
+    this.scheduleRelease();
   }
 }
 

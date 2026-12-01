@@ -15,12 +15,12 @@ A collection is a set of items that lives on a server and is kept in sync with a
 npm install cross-state
 ```
 
-| Import                           | Contains                                 |
-| -------------------------------- | ---------------------------------------- |
-| `cross-state/collection`         | everything for client and server         |
-| `cross-state/collection/react`   | `useCollection`, `useCollectionQuery`    |
-| `cross-state/collection/zod`     | `filterSchema` (optional, needs `zod`)   |
-| `cross-state/collection/mongodb` | `MongoStore` (optional, needs `mongodb`) |
+| Import                           | Contains                                                                             |
+| -------------------------------- | ------------------------------------------------------------------------------------ |
+| `cross-state/collection`         | everything for client and server                                                     |
+| `cross-state/collection/react`   | `useCollection`, `useCollectionQuery`, `useCollectionItem`, `useCollectionItemQuery` |
+| `cross-state/collection/zod`     | `filterSchema` (optional, needs `zod`)                                               |
+| `cross-state/collection/mongodb` | `MongoStore` (optional, needs `mongodb`)                                             |
 
 ## Quick start
 
@@ -206,6 +206,36 @@ const { items, status, isSyncing, isInitialized, error } = useCollectionQuery(to
 - `error` is set if the server refused the query.
 
 `client.get(filter)` resolves as soon as the query is in sync. While offline it resolves with local items, if there are any.
+
+### A single item
+
+For a detail view, subscribe to one item by its id. It is fetched and kept up to date - whether or not a list has loaded it already. If one has, nothing is transferred again.
+
+```tsx
+import { useCollectionItem, useCollectionItemQuery } from 'cross-state/collection/react';
+
+const todo = useCollectionItem(todoClient, id); // the item or undefined
+
+const { item, isInitialized, status, isSyncing, error } = useCollectionItemQuery(todoClient, id);
+```
+
+`item` is `undefined` while nothing is known yet and when the item does not exist; `isInitialized` tells the two apart. The id may be `null` or `undefined`, e.g. while nothing is selected - then nothing is subscribed.
+
+### Memory
+
+Results are kept up to date change by change: a change costs one look at the changed item per query, however many items a client holds.
+
+Items of queries that have had no subscriber for a while are dropped from memory, unless another query still needs them. Such a query starts over when it is used again: it is `'pending'` until the server has answered. Items with unconfirmed writes are never dropped.
+
+```ts
+createClientCollection({
+  collection: todos,
+  connection,
+  memoryRetention: { minutes: 30 }, // default: 5 minutes. Infinity keeps everything.
+});
+```
+
+With a `storage`, what is dropped from memory stays in storage. It is available again after a reload, but not within the same session.
 
 Other things a client knows without asking the server:
 
@@ -599,8 +629,8 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 
 - **No sorting or limits in queries.** Sort and slice on the client.
 - **No partial updates.** `put` replaces the whole item.
-- **Items stay in memory** for the lifetime of a client, also after their queries have ended. Persisted data is cleaned up on load (`retention`).
-- **Each query filters all local items** when something changes. Fine for thousands of items, not tuned for hundreds of thousands.
+- **A query that was dropped from memory is not restored from storage within the same session.** While offline, it stays empty until the next reload. Raise `memoryRetention` if that matters.
+- **Starting or revalidating a query looks at all local items once.** Changes afterwards are cheap, but a client with hundreds of thousands of items and many short-lived queries will notice.
 - **The server checks every subscription for every change.** Equal queries of different connections are only evaluated once, but there is no index of subscriptions yet.
 - **Resend protection is per node and in memory.** After a node restart or a switch to another node, a write that is sent again is applied again. That is harmless with `lastWriteWins`.
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.
