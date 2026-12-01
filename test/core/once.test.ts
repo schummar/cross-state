@@ -19,22 +19,41 @@ describe('store.once', () => {
     expect(store.isActive()).toBe(false);
   });
 
-  test('unsubscribes synchronously when the condition is met', async () => {
-    const store = createStore(0);
+  test('unsubscribes after resolving, leaving time to subscribe first', async () => {
+    const effect = vi.fn();
+    const store = createStore(0, { effect });
     const promise = store.once((value) => value > 0);
-    expect(store.isActive()).toBe(true);
 
     store.set(1);
-    expect(store.isActive()).toBe(false);
     await expect(promise).resolves.toBe(1);
+    // Like code continuing after `await store.once()`:
+    const cancel = store.subscribe(() => undefined);
+    vi.runAllTimers();
+
+    expect(effect).toHaveBeenCalledTimes(1);
+    expect(store.isActive()).toBe(true);
+    cancel();
+    expect(store.isActive()).toBe(false);
   });
 
-  test('unsubscribes synchronously when the condition is already met', async () => {
+  test('unsubscribes after resolving when the condition is already met', async () => {
     const store = createStore(1);
     const promise = store.once((value) => value > 0);
 
-    expect(store.isActive()).toBe(false);
     await expect(promise).resolves.toBe(1);
+    vi.runAllTimers();
+    expect(store.isActive()).toBe(false);
+  });
+
+  test('rejects and unsubscribes when the condition throws', async () => {
+    const store = createStore(0);
+    const promise = store.once(() => {
+      throw new Error('broken condition');
+    });
+
+    await expect(promise).rejects.toThrow('broken condition');
+    vi.runAllTimers();
+    expect(store.isActive()).toBe(false);
   });
 
   test('unsubscribes and clears the timeout when cancelled', async () => {
@@ -73,6 +92,7 @@ describe('store.once', () => {
     const promise = store.once({ timeout: 1000 });
 
     store.set(1);
+    vi.runOnlyPendingTimers(); // the deferred unsubscribe
     expect(vi.getTimerCount()).toBe(0);
     await expect(promise).resolves.toBe(1);
   });

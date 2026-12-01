@@ -287,13 +287,22 @@ export class Store<T> {
       let unsubscribe: Cancel | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
 
-      const finish = () => {
+      const finish = (deferUnsubscribe = false) => {
         isDone = true;
-        unsubscribe?.();
         clearTimeout(timer);
-        signal.removeEventListener('abort', finish);
+        signal.removeEventListener('abort', onCancel);
         externalSignal?.removeEventListener('abort', onExternalAbort);
+
+        if (deferUnsubscribe) {
+          // Give code awaiting the result a chance to subscribe before the store might deactivate.
+          setTimeout(() => unsubscribe?.());
+        } else {
+          unsubscribe?.();
+        }
       };
+
+      // Calling `cancel()` on the returned promise rejects it - just clean up here.
+      const onCancel = () => finish();
 
       const onExternalAbort = () => {
         finish();
@@ -301,22 +310,31 @@ export class Store<T> {
       };
 
       unsubscribe = this.subscribe((value) => {
-        if (isDone || !condition(value)) {
+        if (isDone) {
           return;
         }
 
-        finish();
-        resolve(value);
+        let isMatch;
+        try {
+          isMatch = condition(value);
+        } catch (error) {
+          finish(true);
+          reject(error);
+          return;
+        }
+
+        if (isMatch) {
+          finish(true);
+          resolve(value);
+        }
       });
 
       // The condition might already have been met while subscribing.
       if (isDone) {
-        unsubscribe();
         return;
       }
 
-      // Calling `cancel()` on the returned promise rejects it - just clean up here.
-      signal.addEventListener('abort', finish);
+      signal.addEventListener('abort', onCancel);
       externalSignal?.addEventListener('abort', onExternalAbort);
 
       if (options?.timeout !== undefined) {
