@@ -20,7 +20,12 @@ export type FilterPathValue<T, P extends string> = P extends keyof T
   ? T[P]
   : P extends `${infer K}.${infer Rest}`
     ? K extends keyof T
-      ? FilterPathValue<Nested<NonNullable<T[K]>>, Rest> | Extract<T[K], null | undefined>
+      ? FilterPathValue<Nested<NonNullable<T[K]>>, Rest> extends infer V
+        ? // A path that leads nowhere stays invalid, even if it goes through something optional
+          [V] extends [never]
+          ? never
+          : V | Extract<T[K], null | undefined>
+        : never
       : never
     : never;
 
@@ -91,6 +96,43 @@ type ValidCondition<V, C> = C extends { $elemMatch: infer E }
 // A mapped type over a type parameter keeps tuples and arrays intact
 type ValidFilterList<T, L> = { [I in keyof L]: ValidFilter<T, L[I]> };
 
+// Keys of `string` would match any text - including wrong keys - so they are left out
+type FieldNames<T> = keyof T extends infer K
+  ? K extends string
+    ? string extends K
+      ? never
+      : K
+    : never
+  : never;
+
+/**
+ * The keys that could be meant by the key `K`, as far as it is written:
+ * the fields next to its last segment, and - if it leads to an object - the fields of that object.
+ * Only the path that `K` describes is looked at.
+ */
+type NextKeys<T, K, Prefix extends string = ''> = K extends `$${string}`
+  ? never
+  : K extends `${infer Head}.${infer Rest}`
+    ? Head extends keyof T
+      ? [Nested<NonNullable<T[Head]>>] extends [never]
+        ? never
+        : NextKeys<Nested<NonNullable<T[Head]>>, Rest, `${Prefix}${Head}.`>
+      : `${Prefix}${FieldNames<T>}`
+    : | `${Prefix}${FieldNames<T>}`
+      | (K extends keyof T & string
+          ? [Nested<NonNullable<T[K]>>] extends [never]
+            ? never
+            : `${Prefix}${K}.${FieldNames<Nested<NonNullable<T[K]>>>}`
+          : never);
+
+/**
+ * Keys that are not part of the given filter, but could be written next. They only serve completions and error messages:
+ * the direct fields, the logical operators and - one step at a time - the next segments of the paths that are already there.
+ */
+type SuggestedKeys<T, F> = {
+  [K in FieldNames<T> | '$and' | '$or' | '$nor' | NextKeys<T, keyof F>]?: unknown;
+};
+
 /**
  * Checks a given filter `F` against the item type `T` - including fields of nested objects in dot notation.
  * Only the keys that are actually used are looked at, instead of listing all possible paths of `T`. So big item types stay cheap.
@@ -113,11 +155,14 @@ export type ValidFilter<T, F> =
                 ? never
                 : ValidCondition<FilterPathValue<T, K>, F[K]> | undefined
               : never;
-      };
+      } & SuggestedKeys<T, F>;
 
 /** A filter as function parameter: Evaluates to the given filter `F` if it is valid - and otherwise to what would be valid, so the error shows up at the wrong key. */
-// The bare `F` in the true branch is what lets TypeScript infer it. `Filter<T>` is only there for completions.
-export type FilterInput<T, F> = [F] extends [ValidFilter<T, F>] ? F | Filter<T> : ValidFilter<T, F>;
+// The bare `F` in the true branch is what lets TypeScript infer it. The other members only serve completions:
+// `Filter<T>` describes the direct fields, the checked filter offers the next segments of dotted keys - also inside of logical operators and `$elemMatch`.
+export type FilterInput<T, F> = [F] extends [ValidFilter<T, F>]
+  ? F | Filter<T> | NoInfer<ValidFilter<T, F>>
+  : ValidFilter<T, F>;
 
 export const LOGICAL_OPERATORS: Set<string> = new Set(['$and', '$or', '$nor']);
 export const FIELD_OPERATORS: Set<string> = new Set([

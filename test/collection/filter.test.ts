@@ -6,6 +6,7 @@ import {
   validateFilter,
   type Filter,
   type FilterInput,
+  type ValidFilter,
 } from '@collection/filter';
 import { describe, expect, expectTypeOf, test } from 'vite-plus/test';
 
@@ -377,5 +378,89 @@ describe('types', () => {
     const unknownOperator: Filter<Doc> = { folder: { $regex: 'x' } };
     void unknownField;
     void unknownOperator;
+  });
+
+  test('paths that lead nowhere are invalid, also below optional fields', () => {
+    // @ts-expect-error unknown field below something that can be null
+    define({ 'owner.address.nope': null });
+    // @ts-expect-error unfinished path
+    define({ 'owner.address.': null });
+    // @ts-expect-error unknown field below something optional
+    define({ 'meta.details.nope': null });
+  });
+
+  test('the keys that could be written next are offered one step at a time', () => {
+    type Direct = keyof Doc | '$and' | '$or' | '$nor';
+    /** The keys that are expected in place of a filter - which is what editors offer as completions. */
+    type Offered<F> = keyof ValidFilter<Doc, F>;
+
+    // Nothing written yet: the direct fields
+    expectTypeOf<Offered<{}>>().toEqualTypeOf<Direct>();
+    expectTypeOf<Offered<{ '': 1 }>>().toEqualTypeOf<Direct | ''>();
+
+    // An unfinished or wrong path: what is possible at that position - and nothing deeper
+    expectTypeOf<Offered<{ 'owner.': 1 }>>().toEqualTypeOf<
+      Direct | 'owner.' | 'owner.name' | 'owner.address'
+    >();
+    expectTypeOf<Offered<{ 'owner.na': 1 }>>().toEqualTypeOf<
+      Direct | 'owner.na' | 'owner.name' | 'owner.address'
+    >();
+    expectTypeOf<Offered<{ 'owner.address.': 1 }>>().toEqualTypeOf<
+      Direct | 'owner.address.' | 'owner.address.city'
+    >();
+    expectTypeOf<Offered<{ 'meta.details.x': 1 }>>().toEqualTypeOf<
+      Direct | 'meta.details.x' | 'meta.details.importedOn' | 'meta.details.pages'
+    >();
+    // A wrong segment in the middle: what is possible there
+    expectTypeOf<Offered<{ 'owner.nope.city': 1 }>>().toEqualTypeOf<
+      Direct | 'owner.nope.city' | 'owner.name' | 'owner.address'
+    >();
+
+    // A valid key that leads to an object: its fields
+    expectTypeOf<Offered<{ owner: undefined }>>().toEqualTypeOf<
+      Direct | 'owner.name' | 'owner.address'
+    >();
+    expectTypeOf<Offered<{ 'owner.address': null }>>().toEqualTypeOf<
+      Direct | 'owner.name' | 'owner.address' | 'owner.address.city'
+    >();
+    // A valid key that ends at a value: the fields next to it
+    expectTypeOf<Offered<{ 'owner.name': 'Ann' }>>().toEqualTypeOf<
+      Direct | 'owner.name' | 'owner.address'
+    >();
+    expectTypeOf<Offered<{ userId: '1' }>>().toEqualTypeOf<Direct>();
+
+    // Arrays, dates and operators are not traversed
+    expectTypeOf<Offered<{ 'tags.': 1 }>>().toEqualTypeOf<Direct | 'tags.'>();
+    expectTypeOf<Offered<{ 'attachments.': 1 }>>().toEqualTypeOf<Direct | 'attachments.'>();
+    expectTypeOf<Offered<{ 'modifiedOn.': 1 }>>().toEqualTypeOf<Direct | 'modifiedOn.'>();
+    expectTypeOf<Offered<{ $or: [] }>>().toEqualTypeOf<Direct>();
+
+    // The same inside of logical operators ...
+    type InOr = ValidFilter<Doc, { $or: [{ 'owner.': 1 }, { userId: '1' }] }>['$or'];
+    expectTypeOf<keyof InOr[0]>().toEqualTypeOf<
+      Direct | 'owner.' | 'owner.name' | 'owner.address'
+    >();
+    expectTypeOf<keyof InOr[1]>().toEqualTypeOf<Direct>();
+
+    // ... and for the elements of arrays
+    type InElemMatch = NonNullable<
+      ValidFilter<Doc, { attachments: { $elemMatch: { 'name.': 1 } } }>['attachments']
+    >;
+    expectTypeOf<keyof (InElemMatch & { $elemMatch: unknown })['$elemMatch']>().toEqualTypeOf<
+      'name' | 'size' | '$and' | '$or' | '$nor' | 'name.'
+    >();
+
+    // Offering keys does not make wrong filters valid ...
+    // @ts-expect-error unfinished path
+    define({ 'owner.': 1 });
+    // @ts-expect-error unfinished path in a variable, where excess properties are not checked
+    define({ userId: '1', 'owner.': 1 } as { userId: string; 'owner.': number });
+    // @ts-expect-error wrong value for an offered key
+    define({ owner: undefined, 'owner.name': 1 });
+
+    // ... or valid filters invalid
+    define({ owner: { name: 'Ann', address: null } });
+    define({ 'owner.address': null, 'owner.name': 'Ann' });
+    define({ $or: [{ owner: undefined }, { 'owner.address.city': 'Berlin' }] });
   });
 });
