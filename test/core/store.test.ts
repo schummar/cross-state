@@ -185,6 +185,32 @@ describe('static store', () => {
       ]);
     });
 
+    test('store.subscribe debounce with waitOnRunNow=false discards debounce work queued by an activation effect', async () => {
+      const state = createStore(0, {
+        effect() {
+          this.set(1);
+        },
+      });
+      const listener = vi.fn();
+      state.subscribe(listener, { debounce: { wait: 5, maxWait: 10, waitOnRunNow: false } });
+      expect(listener.mock.calls).toMatchObject([[1, undefined]]);
+
+      vi.advanceTimersByTime(4);
+      state.set(2);
+      vi.advanceTimersByTime(4);
+      state.set(3);
+
+      // maxWait counts from the first change after subscribing (t=4), so nothing fires at t=10.
+      vi.advanceTimersByTime(3);
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(2);
+      expect(listener.mock.calls).toMatchObject([
+        [1, undefined],
+        [3, 1],
+      ]);
+    });
+
     test('store.subscribe default equals', async () => {
       const state = createStore({ a: 1 });
       const listener = vi.fn();

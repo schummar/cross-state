@@ -249,7 +249,13 @@ export class Store<T> {
         'waitOnRunNow' in debounceOption &&
         debounceOption.waitOnRunNow === false;
 
-      (runImmediately ? notifyListener : innerListener)();
+      if (runImmediately) {
+        // Drop debounce work queued while subscribing (e.g. by an activation effect), like a flush would.
+        (innerListener as ReturnType<typeof debounce>).cancel();
+        notifyListener();
+      } else {
+        innerListener();
+      }
     } else {
       previousValue = passive
         ? this.calculatedValue && { value: this.calculatedValue.value }
