@@ -5,25 +5,26 @@ the machine — but to make regressions and optimizations visible as relative ch
 baseline recorded on the _same_ machine.
 
 ```bash
-pnpm bench                            # run everything
-BENCH_VERSION=v1 pnpm bench           # run and record the results as version "v1"
-BENCH_BASELINE=v1 pnpm bench          # run and show "v1" alongside the current numbers
-BENCH_BASELINE=v1,v2 pnpm bench       # ... or several recorded versions at once
-pnpm exec vp test bench store         # filter by file name
-pnpm exec vp test bench -t 'diff'     # filter by group name
+pnpm bench                                # run everything
+VITE_BENCH_VERSION=v1 pnpm bench          # run and record the results as version "v1"
+VITE_BENCH_BASELINE=v1 pnpm bench         # run and show "v1" alongside the current numbers
+VITE_BENCH_BASELINE=v1,v2 pnpm bench      # ... or several recorded versions at once
+pnpm exec vp test bench store             # filter by file name
+pnpm exec vp test bench -t 'diff'         # filter by group name
 ```
 
-Both variables can be combined: `BENCH_VERSION=v3 BENCH_BASELINE=v1,v2 pnpm bench` records a new
-version while showing the older ones in the same table.
+Both variables can be combined: `VITE_BENCH_VERSION=v3 VITE_BENCH_BASELINE=v1,v2 pnpm bench`
+records a new version while showing the older ones in the same table. Note the `VITE_` prefix: `_baseline.ts`
+reads these exact names, which keeps them visible through `import.meta.env` as well.
 
 ## Versions
 
 Recorded results live in `.bench/<version>/<group>/<benchmark>.json`, one file per benchmark.
 Recording under a version name that already exists overwrites it.
 
-`.bench/local/` is git-ignored — use `local` for throwaway before/after measurements. Any other
-version name is committed, so a named baseline (a release, a refactor's starting point) travels
-with the branch. Comparing only makes sense against numbers from the same machine, so treat a
+Versions starting with `local` (`local`, `local-before`, `local-after`, ...) are git-ignored — use
+them for throwaway before/after measurements. Any other version name is committed, so a named
+baseline (a release, a refactor's starting point) travels with the branch. Comparing only makes sense against numbers from the same machine, so treat a
 committed version as a record of what that machine saw, not as a threshold to enforce in CI.
 
 ## Suites
