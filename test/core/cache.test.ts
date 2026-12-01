@@ -806,3 +806,26 @@ describe('cache', () => {
     });
   });
 });
+
+describe('cache forced update with a reentrant subscriber', () => {
+  test('returns the value a subscriber set while being notified', async () => {
+    const cache = createCache(async () => 1);
+    const instance = cache();
+    await instance.get();
+
+    let replaced = false;
+    instance.subscribe(
+      () => {
+        if (!replaced) {
+          replaced = true;
+          instance.updateValue(2);
+        }
+      },
+      { runNow: false },
+    );
+
+    const result = instance.get({ update: 'force' });
+    await expect(result).resolves.toBe(2);
+    await expect(instance.get()).resolves.toBe(2);
+  });
+});

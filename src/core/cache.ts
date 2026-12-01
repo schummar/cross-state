@@ -142,7 +142,8 @@ export class Cache<T, Args extends any[] = []> extends Store<Promise<T>> {
       this.notify();
 
       if ((!promise && !stalePromise) || !backgroundUpdate) {
-        return calculation.value;
+        // Subscribers run synchronously and may have replaced the value while being notified.
+        return (this.calculatedValue ?? calculation).value;
       }
     }
 
