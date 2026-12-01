@@ -257,3 +257,34 @@ describe('cache with connection', () => {
     ]);
   });
 });
+
+describe('cache with connection, forced update', () => {
+  test('closes connections of replaced calculations when the cache deactivates', async () => {
+    let open = 0;
+
+    const cache = createCache<number>(() => async ({ connect }) => {
+      await connect(({ updateValue, updateIsConnected }) => {
+        open++;
+        updateIsConnected(true);
+        updateValue(open);
+        return () => {
+          open--;
+        };
+      });
+      return 0;
+    });
+
+    const cancel = cache().subscribe(() => undefined);
+    await flushPromises();
+    expect(open).toBe(1);
+
+    void cache().get({ update: 'force', backgroundUpdate: true });
+    await flushPromises();
+    expect(open).toBe(2);
+
+    cancel();
+    vi.advanceTimersByTime(10);
+    await flushPromises();
+    expect(open).toBe(0);
+  });
+});

@@ -102,6 +102,48 @@ describe('computed store', () => {
     await benchGroup(ctx, cases);
   });
 
+  test('get() after an unrelated store changed', async (ctx) => {
+    const cases: BenchCases = {};
+    const unrelated = createStore(0);
+    let counter = 0;
+
+    for (const count of [1, 5, 20]) {
+      const sources = makeSources(count);
+      const computed = createStore(({ use }) => sources.reduce((sum, s) => sum + use(s), 0));
+      computed.get();
+
+      cases[`${count} dependenc(ies)`] = () => {
+        unrelated.set(counter++);
+        observe(computed.get());
+      };
+    }
+
+    await benchGroup(ctx, cases);
+  });
+
+  test(`expensive getter over big state (${BIG_SIZE} items)`, async (ctx) => {
+    const source = createStore(bigBase);
+    const computed = createStore(({ use }) =>
+      Object.values(use(source).items).reduce((sum, item) => sum + item.id.length, 0),
+    );
+    computed.get();
+
+    const equalCopies = Array.from({ length: VARIANTS }, () => structuredClone(bigBase));
+    const nextEqual = cycler(equalCopies);
+    const nextUnrelated = cycler(bigShallowChanges);
+
+    await benchGroup(ctx, {
+      'dependency set to an equal copy': () => {
+        source.set(nextEqual());
+        observe(computed.get());
+      },
+      'dependency changed (recompute)': () => {
+        source.set(nextUnrelated());
+        observe(computed.get());
+      },
+    });
+  });
+
   test('recompute after a dependency changed', async (ctx) => {
     const cases: BenchCases = {};
 

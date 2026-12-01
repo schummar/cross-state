@@ -3,7 +3,6 @@ import { allResources, type ResourceGroup } from './resourceGroup';
 import { Store, createStore, type Calculate, type StoreOptions } from './store';
 import { autobind } from '@lib/autobind';
 import type { CacheState, ErrorState, ValueState } from '@lib/cacheState';
-import { calculatedValue } from '@lib/calculatedValue';
 import { calcDuration } from '@lib/duration';
 import { deepEqual } from '@lib/equals';
 import { InstanceCache } from '@lib/instanceCache';
@@ -139,11 +138,11 @@ export class Cache<T, Args extends any[] = []> extends Store<Promise<T>> {
       (update === 'whenStale' && !promise) ||
       update === 'force'
     ) {
-      this.calculatedValue = calculatedValue(this, this.notify);
+      const calculation = this.recalculate();
       this.notify();
 
       if ((!promise && !stalePromise) || !backgroundUpdate) {
-        return this.calculatedValue.value;
+        return calculation.value;
       }
     }
 
