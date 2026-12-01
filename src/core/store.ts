@@ -334,6 +334,12 @@ export class Store<T> {
         return;
       }
 
+      // Or the signal got aborted while subscribing, e.g. by an effect of the store.
+      if (externalSignal?.aborted) {
+        onExternalAbort();
+        return;
+      }
+
       signal.addEventListener('abort', onCancel);
       externalSignal?.addEventListener('abort', onExternalAbort);
 

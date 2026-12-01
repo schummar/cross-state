@@ -56,6 +56,16 @@ describe('store.once', () => {
     expect(store.isActive()).toBe(false);
   });
 
+  test('rejects when the signal gets aborted while subscribing', async () => {
+    const ac = new AbortController();
+    const store = createStore<number | undefined>(undefined, {
+      effect: () => ac.abort('aborted by effect'),
+    });
+
+    await expect(store.once({ signal: ac.signal })).rejects.toBe('aborted by effect');
+    expect(store.isActive()).toBe(false);
+  });
+
   test('unsubscribes and clears the timeout when cancelled', async () => {
     const store = createStore<number | undefined>(undefined);
     const promise = store.once({ timeout: 1000 });
@@ -92,7 +102,7 @@ describe('store.once', () => {
     const promise = store.once({ timeout: 1000 });
 
     store.set(1);
-    vi.runOnlyPendingTimers(); // the deferred unsubscribe
+    vi.advanceTimersByTime(0); // only the deferred unsubscribe, not the 1000ms timeout
     expect(vi.getTimerCount()).toBe(0);
     await expect(promise).resolves.toBe(1);
   });
