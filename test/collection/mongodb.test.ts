@@ -595,7 +595,38 @@ describe('changes made directly in MongoDB', () => {
 });
 
 describe('without pre-images', () => {
-  test('clients still lose items that have left their query', async () => {
+  test('the store refuses to work if they are not enabled and it may not enable them', async () => {
+    const { db } = await setup([]);
+    await client.db(db).createCollection('plain');
+
+    const store = new MongoStore({
+      collection: emailCollection,
+      client,
+      db,
+      name: 'plain',
+      setup: false,
+    });
+
+    await expect(store.getState()).rejects.toThrow(
+      'Pre- and post-images are not enabled for the collection "plain"',
+    );
+
+    // Once the collection is prepared, the same setting works
+    await client
+      .db(db)
+      .command({ collMod: 'plain', changeStreamPreAndPostImages: { enabled: true } });
+
+    const prepared = new MongoStore({
+      collection: emailCollection,
+      client,
+      db,
+      name: 'plain',
+      setup: false,
+    });
+    expect(await prepared.getState()).toMatchObject({ seq: 0 });
+  });
+
+  test('if they get lost at runtime, clients still lose items that have left their query', async () => {
     const { db, createServer, createPeer } = await setup();
     const server = createServer();
     const other = createServer();

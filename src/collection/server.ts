@@ -148,6 +148,9 @@ export class ServerCollection<TCollection extends Collection> {
 
     if (isPromise(state)) {
       this.ready = state.then(init);
+      this.ready.catch((error) => {
+        console.error(`[${options.collection.domain}] Failed to start:`, error);
+      });
     } else {
       init(state);
       this.ready = Promise.resolve();

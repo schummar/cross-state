@@ -41,7 +41,8 @@ export interface MongoStoreOptions<TCollection extends Collection> {
    * @default 'cross-state.meta'
    */
   metaCollection?: string;
-  /** Create the collection and the index for the version field and enable pre images, if necessary.
+  /** Create the collection and the index for the version field and enable pre- and post-images, if necessary.
+   * Pre- and post-images are required. If they can not be enabled - with `setup: false` or for lack of rights - the collection has to be prepared.
    * @default true
    */
   setup?: boolean;
@@ -142,11 +143,21 @@ export class MongoStore<
           }
         });
         await this.coll.createIndex({ [this.versionField]: 1 });
-        // The state of a document before it was changed tells, which queries it has left
-        await db.command({
-          collMod: this.name,
-          changeStreamPreAndPostImages: { enabled: true },
-        });
+        // Needs more rights than reading and writing. If the user lacks them, the collection has to be prepared - which is checked below.
+        await db
+          .command({ collMod: this.name, changeStreamPreAndPostImages: { enabled: true } })
+          .catch(() => undefined);
+      }
+
+      // The state of a document before it was changed tells, which queries it has left. Without it, changes can not be forwarded correctly.
+      const [info] = await db.listCollections({ name: this.name }, { nameOnly: false }).toArray();
+      const options = (info as { options?: Document } | undefined)?.options;
+
+      if (!options?.changeStreamPreAndPostImages?.enabled) {
+        throw new Error(
+          `MongoStore: Pre- and post-images are not enabled for the collection "${this.name}", and the database user is not allowed to enable them. ` +
+            `Enable them once with a user that is: db.runCommand({ collMod: "${this.name}", changeStreamPreAndPostImages: { enabled: true } })`,
+        );
       }
 
       // Everything that happens after this point in time will be reported by the change stream

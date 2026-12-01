@@ -442,21 +442,28 @@ That is all it takes to get:
 
 Documents are your items, unchanged, plus a version field (`_v`). The id of an item is also used as `_id`. A collection that already has documents can be used as it is, provided `_id` holds the id of each item.
 
-| Option           | Default                           |                                                                                 |
-| ---------------- | --------------------------------- | ------------------------------------------------------------------------------- |
-| `client`         |                                   | A connected `MongoClient`                                                       |
-| `db`             | database of the connection string | Name of the database                                                            |
-| `name`           | `domain` of the collection        | Name of the MongoDB collection                                                  |
-| `versionField`   | `'_v'`                            | Field that holds the version of a document. Not part of the items.              |
-| `metaCollection` | `'cross-state.meta'`              | Collection that holds one small document per collection: its sequence counter   |
-| `setup`          | `true`                            | Create the collection and the index on the version field, and enable pre-images |
-| `onError`        |                                   | Called when the change stream fails. It is re-opened and clients revalidate.    |
+| Option           | Default                           |                                                                                           |
+| ---------------- | --------------------------------- | ----------------------------------------------------------------------------------------- |
+| `client`         |                                   | A connected `MongoClient`                                                                 |
+| `db`             | database of the connection string | Name of the database                                                                      |
+| `name`           | `domain` of the collection        | Name of the MongoDB collection                                                            |
+| `versionField`   | `'_v'`                            | Field that holds the version of a document. Not part of the items.                        |
+| `metaCollection` | `'cross-state.meta'`              | Collection that holds one small document per collection: its sequence counter             |
+| `setup`          | `true`                            | Create the collection and the index on the version field, and enable pre- and post-images |
+| `onError`        |                                   | Called when the change stream fails. It is re-opened and clients revalidate.              |
 
 Things to know:
 
 - **Set a `filter` schema.** Without it, clients can filter on every field that is stored in a document - also on fields that your item schema would never send to them. See [Filter validation](#filter-validation).
 - **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers.
-- **Pre-images are enabled on the collection** (`changeStreamPreAndPostImages`). They tell which queries a document has left when it was changed elsewhere. With `setup: false`, enable them yourself.
+- **Pre- and post-images are required** (`changeStreamPreAndPostImages`). They are how a server learns what a document looked like before somebody else changed it - which tells whose queries it has left. The store enables them itself if the database user is allowed to (`collMod`, e.g. the `dbAdmin` role). Otherwise prepare the collection once, or the store refuses to start:
+
+  ```js
+  db.runCommand({ collMod: 'todos', changeStreamPreAndPostImages: { enabled: true } });
+  ```
+
+  MongoDB then keeps the previous state of each changed document for as long as the change is in the oplog. That costs some write load and storage on the database.
+
 - **Call `store.close()`** on shutdown to stop the change stream.
 
 ## Server options
