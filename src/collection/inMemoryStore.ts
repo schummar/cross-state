@@ -1,5 +1,5 @@
 import type { Collection } from '@collection/collection';
-import { matchesFilter } from '@collection/filter';
+import { matchesUntyped } from '@collection/filter';
 import {
   type CollectionStore,
   type StoreChange,
@@ -49,7 +49,7 @@ export class InMemoryStore<
     const results: StoreRecord<TCollection>[] = [];
 
     for (const record of this.data.values()) {
-      if ((since === null || record.v > since) && matchesFilter(record.item, filter)) {
+      if ((since === null || record.v > since) && matchesUntyped(record.item, filter)) {
         results.push(record);
       }
     }

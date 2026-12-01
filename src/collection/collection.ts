@@ -19,11 +19,11 @@ export interface Collection<
   /** Validates items - on the server before they are stored, on the client before they are used. */
   schema: StandardSchemaV1<any, TItem>;
   /**
-   * Validates the filters that clients send, before the server uses them. See `filterSchema` in `cross-state/collection/zod`.
-   * Without it, filters are only checked for their structure: Any field can be queried and values have to arrive in the right type,
-   * which requires a transport that preserves types like Date.
+   * Validates the filters that clients send, before the server uses them.
+   * By default, it is derived from `schema` (see `filterSchema`): Only known fields can be queried and values have to be valid for their field.
+   * Set to false to only check the structure of filters: Any field can be queried then, and values have to arrive in the right type.
    */
-  filter?: StandardSchemaV1<any, Filter<TItem>>;
+  filter?: StandardSchemaV1<any, Filter<TItem>> | false;
   /** Name of the field that identifies an item */
   id: TId;
   /**

@@ -17,7 +17,9 @@ interface Doc {
   modifiedOn: Date;
   tags: string[];
   deletedOn?: Date | null;
-  meta?: { source: string };
+  meta?: { source: string; details?: { importedOn: Date; pages: number } };
+  owner: { name: string; address: { city: string } | null };
+  attachments?: { name: string; size: number }[];
 }
 
 const doc: Doc = {
@@ -30,6 +32,11 @@ const doc: Doc = {
   tags: ['work', 'urgent'],
   deletedOn: null,
   meta: { source: 'import' },
+  owner: { name: 'Ann', address: { city: 'Berlin' } },
+  attachments: [
+    { name: 'a.pdf', size: 100 },
+    { name: 'b.png', size: 5 },
+  ],
 };
 
 const matches = (filter: Filter<Doc>, item: Doc = doc) => matchesFilter(item, filter);
@@ -147,6 +154,49 @@ describe('matchesFilter', () => {
     expect(matches({ meta: { source: 'manual' } })).toBe(false);
   });
 
+  test('dot notation addresses fields of nested objects', () => {
+    expect(matches({ 'owner.name': 'Ann' })).toBe(true);
+    expect(matches({ 'owner.name': 'Bob' })).toBe(false);
+    expect(matches({ 'owner.address.city': { $in: ['Berlin', 'Paris'] } })).toBe(true);
+    expect(matches({ 'owner.address.city': { $gt: 'C' } })).toBe(false);
+    expect(matches({ 'meta.source': { $ne: 'manual' } })).toBe(true);
+  });
+
+  test('dot notation through missing objects yields nothing', () => {
+    expect(matches({ 'meta.details.pages': 5 })).toBe(false);
+    expect(matches({ 'meta.details.pages': null })).toBe(true);
+    expect(matches({ 'meta.details.pages': { $exists: false } })).toBe(true);
+    expect(
+      matches(
+        { 'owner.address.city': 'Berlin' },
+        { ...doc, owner: { name: 'Ann', address: null } },
+      ),
+    ).toBe(false);
+  });
+
+  test('dot notation does not look into arrays', () => {
+    expect(matches({ 'attachments.name': 'a.pdf' } as any)).toBe(false);
+    expect(matches({ 'attachments.0.name': 'a.pdf' } as any)).toBe(false);
+  });
+
+  test('$elemMatch requires a single element to meet all conditions', () => {
+    expect(matches({ attachments: { $elemMatch: { name: 'a.pdf' } } })).toBe(true);
+    expect(matches({ attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 50 } } } })).toBe(
+      true,
+    );
+    expect(matches({ attachments: { $elemMatch: { name: 'b.png', size: { $gt: 50 } } } })).toBe(
+      false,
+    );
+    expect(matches({ attachments: { $elemMatch: { $or: [{ size: 5 }, { size: 6 }] } } })).toBe(
+      true,
+    );
+    expect(matches({ attachments: { $elemMatch: {} } })).toBe(true);
+    expect(matches({ attachments: { $elemMatch: {} } }, { ...doc, attachments: [] })).toBe(false);
+    expect(matches({ attachments: { $elemMatch: {} } }, { ...doc, attachments: undefined })).toBe(
+      false,
+    );
+  });
+
   test('$and, $or and $nor', () => {
     expect(matches({ $and: [{ userId: '123' }, { size: { $gt: 5 } }] })).toBe(true);
     expect(matches({ $and: [{ userId: '123' }, { size: { $gt: 50 } }] })).toBe(false);
@@ -192,6 +242,8 @@ describe('validateFilter', () => {
       big: { $exists: false },
       tags: ['a'],
       meta: { source: 'import' },
+      'owner.address.city': { $ne: 'Paris' },
+      attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 1 } } },
       $and: [{ $or: [{ starred: true }, { $nor: [{ id: 'x' }] }] }],
     };
 
@@ -222,6 +274,16 @@ describe('validateFilter', () => {
     ['class instances', { a: new Map() }, 'filter.a: unsupported value'],
     ['NaN', { a: Number.NaN }, 'filter.a: unsupported value'],
     ['operator in $in', { a: { $in: [{ $gt: 1 }] } }, 'unexpected operator "$gt"'],
+    [
+      'invalid $elemMatch',
+      { a: { $elemMatch: { b: { $foo: 1 } } } },
+      'filter.a.$elemMatch.b.$foo: unknown operator',
+    ],
+    [
+      '$elemMatch without filter',
+      { a: { $elemMatch: 1 } },
+      'filter.a.$elemMatch: expected an object',
+    ],
   ])('rejects %s', (_name, filter, message) => {
     expect(() => validateFilter(filter)).toThrow(InvalidFilterError);
     expect(() => validateFilter(filter)).toThrow(message);
@@ -269,6 +331,28 @@ describe('types', () => {
     expectTypeOf<{ folder: { $in: number[] } }>().not.toExtend<Filter<Doc>>();
     expectTypeOf<{ modifiedOn: { $lt: string } }>().not.toExtend<Filter<Doc>>();
     expectTypeOf<{ $or: { userId: number }[] }>().not.toExtend<Filter<Doc>>();
+
+    expectTypeOf<{ 'owner.name': string }>().toExtend<Filter<Doc>>();
+    expectTypeOf<{ 'owner.address.city': { $in: string[] } }>().toExtend<Filter<Doc>>();
+    expectTypeOf<{ 'meta.details.importedOn': { $lt: Date } }>().toExtend<Filter<Doc>>();
+    expectTypeOf<{ 'meta.details.pages': null }>().toExtend<Filter<Doc>>();
+    expectTypeOf<{ attachments: { $elemMatch: { size: { $gt: number } } } }>().toExtend<
+      Filter<Doc>
+    >();
+
+    expectTypeOf<{ 'owner.name': number }>().not.toExtend<Filter<Doc>>();
+    expectTypeOf<{ 'meta.details.pages': string }>().not.toExtend<Filter<Doc>>();
+    expectTypeOf<{ attachments: { $elemMatch: { size: string } } }>().not.toExtend<Filter<Doc>>();
+
+    // @ts-expect-error unknown nested field
+    const unknownNested: Filter<Doc> = { 'owner.nope': 1 };
+    // @ts-expect-error arrays are not traversed
+    const throughArray: Filter<Doc> = { 'attachments.name': 'a.pdf' };
+    // @ts-expect-error $elemMatch needs an array of objects
+    const elemMatchOnValues: Filter<Doc> = { tags: { $elemMatch: {} } };
+    void unknownNested;
+    void throughArray;
+    void elemMatchOnValues;
 
     // @ts-expect-error unknown field
     const unknownField: Filter<Doc> = { nope: 1 };

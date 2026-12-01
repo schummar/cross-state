@@ -142,7 +142,6 @@ export default defineConfig({
       'persist/register': 'src/persist/register.ts',
       'collection/index': 'src/collection/index.ts',
       'collection/react': 'src/collection/useCollection.ts',
-      'collection/zod': 'src/collection/zod.ts',
     },
     platform: 'neutral',
     sourcemap: true,

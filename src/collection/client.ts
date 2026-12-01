@@ -10,7 +10,7 @@ import {
   digestEquals,
   type DigestEntry,
 } from '@collection/digest';
-import { matchesFilter } from '@collection/filter';
+import { matchesUntyped } from '@collection/filter';
 import { randomId } from '@collection/inMemoryStore';
 import type {
   CollectionDownMessage,
@@ -121,7 +121,7 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
       const items: GetParam<TCollection, 'item'>[] = [];
 
       for (const item of client.values()) {
-        if (matchesFilter(item, this.query)) {
+        if (matchesUntyped(item, this.query)) {
           items.push(item);
         }
       }
@@ -458,7 +458,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const { collection } = this.options;
 
     for (const [key, record] of this.base) {
-      if (matchesFilter(record.item, collQuery.query)) {
+      if (matchesUntyped(record.item, collQuery.query)) {
         yield { key, id: record.item[collection.id], v: record.v, item: record.item };
       }
     }
@@ -727,7 +727,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       const neededElsewhere = Array.from(this.wire.values()).some(
-        (other) => other !== collQuery && matchesFilter(entry.item, other.query),
+        (other) => other !== collQuery && matchesUntyped(entry.item, other.query),
       );
 
       if (neededElsewhere) {
@@ -850,7 +850,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** Invalidate all queries that are affected by a change of the given states of an item. */
   protected notify(...states: (GetParam<TCollection, 'item'> | undefined)[]): void {
     for (const collQuery of Array.from(this.queries.values())) {
-      if (states.some((item) => item !== undefined && matchesFilter(item, collQuery.query))) {
+      if (states.some((item) => item !== undefined && matchesUntyped(item, collQuery.query))) {
         this.touch(collQuery);
       }
     }
@@ -910,7 +910,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     for (const [key, record] of state.items) {
       const item = record.item as GetParam<TCollection, 'item'>;
 
-      if (!retained.some((query) => matchesFilter(item, query))) {
+      if (!retained.some((query) => matchesUntyped(item, query))) {
         // Not covered by any query anymore: Nothing keeps it up to date.
         this.storage?.setItem(key, undefined);
       } else if (!this.base.has(key)) {

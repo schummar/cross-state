@@ -10,7 +10,8 @@ import {
   MAX_BUCKETS,
   type DigestEntry,
 } from '@collection/digest';
-import { andFilters, matchesFilter, validateFilter } from '@collection/filter';
+import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
+import { canDeriveFilterSchema, filterSchema } from '@collection/filterSchema';
 import { randomId } from '@collection/inMemoryStore';
 import MatchCache from '@collection/matchCache';
 import type {
@@ -22,6 +23,7 @@ import type {
   MutationId,
   RejectReason,
 } from '@collection/protocol';
+import type { StandardSchemaV1 } from '@collection/standardSchema';
 import {
   isConflict,
   type CollectionStore,
@@ -102,6 +104,7 @@ export class ServerCollection<TCollection extends Collection> {
   /** Resolves when the store has been contacted and the server can process messages. */
   readonly ready: Promise<void>;
 
+  protected filterSchema?: StandardSchemaV1<any, GetParam<TCollection, 'query'>>;
   protected isReady = false;
   protected isDisposed = false;
   protected epoch = '';
@@ -119,6 +122,16 @@ export class ServerCollection<TCollection extends Collection> {
   protected waiting: { seq: number; callback: () => void }[] = [];
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
+    const { filter, schema, domain } = options.collection;
+
+    if (filter === undefined && !canDeriveFilterSchema(schema)) {
+      throw new Error(
+        `[${domain}] Can not derive the filter schema from the item schema. Set "filter" explicitly: filterSchema({ ...fields }) - or false to accept any filter.`,
+      );
+    }
+
+    this.filterSchema = filter === false ? undefined : (filter ?? filterSchema(schema));
+
     this.log = new Changelog(options.changelogSize ?? 1000);
 
     const init = (state: { epoch: string; seq: number }) => {
@@ -325,8 +338,8 @@ export class ServerCollection<TCollection extends Collection> {
     let query: GetParam<TCollection, 'query'>;
 
     try {
-      if (collection.filter) {
-        let result = collection.filter['~standard'].validate(rawQuery);
+      if (this.filterSchema) {
+        let result = this.filterSchema['~standard'].validate(rawQuery);
         if (isPromise(result)) {
           result = await result;
         }
@@ -415,13 +428,13 @@ export class ServerCollection<TCollection extends Collection> {
         const entry = net.get(id) ?? { matched: false, last: change };
         entry.last = change;
         entry.matched ||=
-          (!!change.old && matchesFilter(change.old.item, query)) ||
-          (!!change.new && matchesFilter(change.new.item, query));
+          (!!change.old && matchesUntyped(change.old.item, query)) ||
+          (!!change.new && matchesUntyped(change.new.item, query));
         net.set(id, entry);
       }
 
       for (const { matched, last } of net.values()) {
-        if (last.new && matchesFilter(last.new.item, query)) {
+        if (last.new && matchesUntyped(last.new.item, query)) {
           buffer.push(['update', last.new.item, last.new.v]);
         } else if (matched && !(last.new && this.matchesAny(state, last.new.item))) {
           buffer.push(['remove', last.id, last.seq]);
@@ -625,7 +638,7 @@ export class ServerCollection<TCollection extends Collection> {
       if (
         matchCache
           ? matchCache.matches(item, queryState.hash, queryState.query)
-          : matchesFilter(item, queryState.query)
+          : matchesUntyped(item, queryState.query)
       ) {
         return true;
       }

@@ -1,8 +1,52 @@
 import { deepEqual } from '@lib/equals';
 import { isPlainObject } from '@lib/helpers';
 
-/** For array fields, a filter can refer to the whole array or to its elements - like in MongoDB. */
-export type FilterValue<V> = V extends readonly (infer U)[] ? U | V : V;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+/** Objects whose fields can be addressed. Arrays, dates and other built-ins are treated as values. */
+type Nested<T> = T extends
+  | readonly unknown[]
+  | Date
+  | Map<any, any>
+  | Set<any>
+  | ((...args: any[]) => any)
+  ? never
+  : T extends object
+    ? T
+    : never;
+
+type PrevDepth = [never, 0, 1, 2, 3];
+
+/**
+ * All fields of an object, including fields of nested objects in dot notation: `'address.city'`.
+ * Arrays are not traversed - use `$elemMatch` to look into their elements.
+ */
+export type FilterPath<T, Depth extends number = 4> = [Depth] extends [never]
+  ? never
+  : {
+      [K in keyof T & string]:
+        | K
+        | ([Nested<NonNullable<T[K]>>] extends [never]
+            ? never
+            : `${K}.${FilterPath<Nested<NonNullable<T[K]>>, PrevDepth[Depth]>}`);
+    }[keyof T & string];
+
+/** The type of the field at a path. Fields below something optional are optional themselves. */
+export type FilterPathValue<T, P extends string> = P extends keyof T
+  ? T[P]
+  : P extends `${infer K}.${infer Rest}`
+    ? K extends keyof T
+      ? FilterPathValue<Nested<NonNullable<T[K]>>, Rest> | Extract<T[K], null | undefined>
+      : never
+    : never;
+
+/**
+ * For array fields, a filter can refer to the whole array or to its elements - like in MongoDB.
+ * Optional fields can be compared with null, which also stands for "not there".
+ */
+export type FilterValue<V> =
+  | (V extends readonly (infer U)[] ? U | V : V)
+  | (undefined extends V ? null : never);
 
 export interface FilterOperators<V> {
   /** Equal. For array fields: The array contains the value. */
@@ -19,6 +63,12 @@ export interface FilterOperators<V> {
   $lte?: FilterValue<V>;
   /** Whether the field is present. null counts as present, undefined does not. */
   $exists?: boolean;
+  /** For arrays of objects: At least one element matches all conditions of the filter. */
+  $elemMatch?: NonNullable<V> extends readonly (infer U)[]
+    ? [Nested<U>] extends [never]
+      ? never
+      : Filter<Nested<U>>
+    : never;
 }
 
 export type FieldFilter<V> = FilterValue<V> | FilterOperators<V>;
@@ -28,18 +78,22 @@ export type FieldFilter<V> = FilterValue<V> | FilterOperators<V>;
  * `{ userId: '123', folder: { $in: ['inbox', 'sent'] }, modifiedOn: { $lt: new Date() } }`
  *
  * All conditions have to be met. `{}` matches everything.
+ * Fields of nested objects are addressed in dot notation: `{ 'address.city': 'Berlin' }`
  */
-export type Filter<T> = { [K in keyof T]?: FieldFilter<T[K]> } & {
-  /** All filters have to match */
-  $and?: readonly Filter<T>[];
-  /** At least one filter has to match */
-  $or?: readonly Filter<T>[];
-  /** None of the filters may match */
-  $nor?: readonly Filter<T>[];
-};
+export type Filter<T> =
+  IsAny<T> extends true
+    ? Record<string, any>
+    : { [P in FilterPath<T>]?: FieldFilter<FilterPathValue<T, P>> } & {
+        /** All filters have to match */
+        $and?: readonly Filter<T>[];
+        /** At least one filter has to match */
+        $or?: readonly Filter<T>[];
+        /** None of the filters may match */
+        $nor?: readonly Filter<T>[];
+      };
 
-const LOGICAL_OPERATORS = new Set(['$and', '$or', '$nor']);
-const FIELD_OPERATORS = new Set([
+export const LOGICAL_OPERATORS: Set<string> = new Set(['$and', '$or', '$nor']);
+export const FIELD_OPERATORS: Set<string> = new Set([
   '$eq',
   '$ne',
   '$in',
@@ -49,10 +103,11 @@ const FIELD_OPERATORS = new Set([
   '$lt',
   '$lte',
   '$exists',
+  '$elemMatch',
 ]);
 const MAX_DEPTH = 8;
 
-function isOperators(value: unknown): value is Record<string, unknown> {
+export function isOperators(value: unknown): value is Record<string, unknown> {
   if (!isPlainObject(value)) {
     return false;
   }
@@ -130,32 +185,64 @@ function matchesOperator(value: unknown, operator: string, operand: unknown): bo
     case '$exists':
       return (value !== undefined) === operand;
 
+    case '$elemMatch':
+      return (
+        Array.isArray(value) &&
+        value.some(
+          (element) => isPlainObject(element) && matchesUntyped(element, operand as object),
+        )
+      );
+
     default:
       return false;
   }
 }
 
+/** Dot notation only leads through objects. Arrays are not traversed. */
+function getPath(item: unknown, path: string): unknown {
+  if (!path.includes('.')) {
+    return (item as Record<string, unknown>)[path];
+  }
+
+  let value = item;
+
+  for (const key of path.split('.')) {
+    if (!isPlainObject(value)) {
+      return undefined;
+    }
+
+    value = value[key];
+  }
+
+  return value;
+}
+
 /** Decides whether an item is part of a filter. Runs on the client and the server. */
 export function matchesFilter<T>(item: T, filter: Filter<T>): boolean {
+  return matchesUntyped(item, filter);
+}
+
+/** Like matchesFilter, for places where the type of the item is not known. */
+export function matchesUntyped(item: unknown, filter: object): boolean {
   for (const [key, condition] of Object.entries(filter)) {
     if (condition === undefined) {
       continue;
     }
 
     if (key === '$and') {
-      if (!(condition as Filter<T>[]).every((part) => matchesFilter(item, part))) {
+      if (!(condition as object[]).every((part) => matchesUntyped(item, part))) {
         return false;
       }
     } else if (key === '$or') {
-      if (!(condition as Filter<T>[]).some((part) => matchesFilter(item, part))) {
+      if (!(condition as object[]).some((part) => matchesUntyped(item, part))) {
         return false;
       }
     } else if (key === '$nor') {
-      if ((condition as Filter<T>[]).some((part) => matchesFilter(item, part))) {
+      if ((condition as object[]).some((part) => matchesUntyped(item, part))) {
         return false;
       }
     } else {
-      const value = (item as Record<string, unknown>)[key];
+      const value = getPath(item, key);
 
       if (isOperators(condition)) {
         for (const [operator, operand] of Object.entries(condition)) {
@@ -262,6 +349,11 @@ export function validateFilter<T = any>(filter: unknown, path = 'filter', depth 
 
         if (operator === '$exists' && typeof operand !== 'boolean') {
           throw new InvalidFilterError(`${keyPath}.${operator}: expected a boolean`);
+        }
+
+        if (operator === '$elemMatch') {
+          validateFilter(operand, `${keyPath}.${operator}`, depth + 1);
+          continue;
         }
 
         validateValue(operand, `${keyPath}.${operator}`, depth + 1);

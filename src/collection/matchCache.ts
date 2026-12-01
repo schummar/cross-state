@@ -1,5 +1,5 @@
 import type { Collection } from '@collection/collection';
-import { matchesFilter } from '@collection/filter';
+import { matchesUntyped } from '@collection/filter';
 import type { GetParam } from '@collection/types';
 
 /** Remembers for one item, which queries it matches - so equal queries of many connections are only evaluated once. */
@@ -20,7 +20,7 @@ export default class MatchCache<TCollection extends Collection> {
     let matches = this.cache.get(queryHash);
 
     if (matches === undefined) {
-      matches = matchesFilter(item, query);
+      matches = matchesUntyped(item, query);
       this.cache.set(queryHash, matches);
     }
 
