@@ -124,9 +124,19 @@ export class Cache<T, Args extends any[] = []> extends Store<Promise<T>> {
     this.addEffect(this.onActivation);
   }
 
-  get({ update = 'whenStale', backgroundUpdate = false }: CacheGetOptions = {}): Promise<T> {
-    if (!this.calculatedValue?.check()) {
-      this.calculatedValue?.stop();
+  get(options: CacheGetOptions = {}): Promise<T> {
+    const { update = 'whenStale', backgroundUpdate = false } = options;
+    const checked = this.calculatedValue;
+    const isUpToDate = checked?.check();
+
+    // Reading dependencies while checking can synchronously replace the calculation (e.g. an
+    // effect teardown changing another dependency). Then start over with the current one.
+    if (this.calculatedValue !== checked) {
+      return this.get(options);
+    }
+
+    if (checked && !isUpToDate) {
+      checked.stop();
       this.calculatedValue = undefined;
     }
 
