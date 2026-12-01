@@ -276,41 +276,52 @@ export class Store<T> {
     const options = args[0] instanceof Function ? args[1] : args[0];
 
     return new PromiseWithCancel<T>((resolve, reject, signal) => {
-      let stopped = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const externalSignal = options?.signal;
 
-      const cancel = this.subscribe(
-        (value) => {
-          if (stopped || !condition(value)) {
-            return;
-          }
-
-          resolve(value);
-          stopped = true;
-          if (timer) {
-            clearTimeout(timer);
-          }
-          setTimeout(() => cancel());
-        },
-        {
-          runNow: !!condition,
-        },
-      );
-
-      if (stopped) {
+      if (externalSignal?.aborted) {
+        reject(externalSignal.reason ?? new Error('cancelled'));
         return;
       }
 
-      signal.addEventListener('abort', cancel);
+      let isDone = false;
+      let unsubscribe: Cancel | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
 
-      options?.signal?.addEventListener('abort', () => {
-        cancel();
-        reject(options.signal?.reason ?? new Error('cancelled'));
+      const finish = () => {
+        isDone = true;
+        unsubscribe?.();
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+      };
+
+      const onExternalAbort = () => {
+        finish();
+        reject(externalSignal?.reason ?? new Error('cancelled'));
+      };
+
+      unsubscribe = this.subscribe((value) => {
+        if (isDone || !condition(value)) {
+          return;
+        }
+
+        finish();
+        resolve(value);
       });
+
+      // The condition might already have been met while subscribing.
+      if (isDone) {
+        unsubscribe();
+        return;
+      }
+
+      // Calling `cancel()` on the returned promise rejects it - just clean up here.
+      signal.addEventListener('abort', finish);
+      externalSignal?.addEventListener('abort', onExternalAbort);
 
       if (options?.timeout !== undefined) {
         timer = setTimeout(() => {
-          cancel();
+          finish();
           reject(new Error('timeout'));
         }, calcDuration(options.timeout));
       }
