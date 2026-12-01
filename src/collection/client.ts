@@ -10,7 +10,7 @@ import {
   digestEquals,
   type DigestEntry,
 } from '@collection/digest';
-import { matchesUntyped } from '@collection/filter';
+import { matchesUntyped, type FilterInput } from '@collection/filter';
 import { randomId } from '@collection/inMemoryStore';
 import type {
   CollectionDownMessage,
@@ -274,7 +274,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     return this.outbox.map(({ type, id }) => ({ type, id }));
   }
 
-  getQuery(query: GetParam<TCollection, 'query'>): CollQuery<TCollection> {
+  getQuery<const F>(filter: FilterInput<GetParam<TCollection, 'item'>, F>): CollQuery<TCollection> {
+    const query = filter as GetParam<TCollection, 'query'>;
     const key = simpleHash(query);
     let collQuery = this.queries.get(key);
 
@@ -289,8 +290,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
    * Resolves with the items of a query, as soon as they are in sync with the server.
    * While offline, it resolves with local items, if there are any.
    */
-  async get(query: GetParam<TCollection, 'query'>): Promise<GetParam<TCollection, 'item'>[]> {
-    const collQuery = this.getQuery(query);
+  async get<const F>(
+    filter: FilterInput<GetParam<TCollection, 'item'>, F>,
+  ): Promise<GetParam<TCollection, 'item'>[]> {
+    const collQuery = this.getQuery(filter as GetParam<TCollection, 'query'>);
     const result = await collQuery.once(
       (x) => x.status === 'synced' || (x.status === 'local' && !x.isSyncing),
     );

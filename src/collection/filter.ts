@@ -15,22 +15,6 @@ type Nested<T> = T extends
     ? T
     : never;
 
-type PrevDepth = [never, 0, 1, 2, 3];
-
-/**
- * All fields of an object, including fields of nested objects in dot notation: `'address.city'`.
- * Arrays are not traversed - use `$elemMatch` to look into their elements.
- */
-export type FilterPath<T, Depth extends number = 4> = [Depth] extends [never]
-  ? never
-  : {
-      [K in keyof T & string]:
-        | K
-        | ([Nested<NonNullable<T[K]>>] extends [never]
-            ? never
-            : `${K}.${FilterPath<Nested<NonNullable<T[K]>>, PrevDepth[Depth]>}`);
-    }[keyof T & string];
-
 /** The type of the field at a path. Fields below something optional are optional themselves. */
 export type FilterPathValue<T, P extends string> = P extends keyof T
   ? T[P]
@@ -78,12 +62,14 @@ export type FieldFilter<V> = FilterValue<V> | FilterOperators<V>;
  * `{ userId: '123', folder: { $in: ['inbox', 'sent'] }, modifiedOn: { $lt: new Date() } }`
  *
  * All conditions have to be met. `{}` matches everything.
- * Fields of nested objects are addressed in dot notation: `{ 'address.city': 'Berlin' }`
+ *
+ * This type only knows the direct fields of an item, which keeps it cheap.
+ * Fields of nested objects can be addressed in dot notation (`{ 'address.city': 'Berlin' }`) wherever a filter is passed to a function - see `ValidFilter`.
  */
 export type Filter<T> =
   IsAny<T> extends true
     ? Record<string, any>
-    : { [P in FilterPath<T>]?: FieldFilter<FilterPathValue<T, P>> } & {
+    : { [K in keyof T & string]?: FieldFilter<T[K]> } & {
         /** All filters have to match */
         $and?: readonly Filter<T>[];
         /** At least one filter has to match */
@@ -91,6 +77,47 @@ export type Filter<T> =
         /** None of the filters may match */
         $nor?: readonly Filter<T>[];
       };
+
+type ValidCondition<V, C> = C extends { $elemMatch: infer E }
+  ? Omit<FilterOperators<V>, '$elemMatch'> & {
+      $elemMatch: NonNullable<V> extends readonly (infer U)[]
+        ? [Nested<U>] extends [never]
+          ? never
+          : ValidFilter<Nested<U>, E>
+        : never;
+    }
+  : FieldFilter<V>;
+
+// A mapped type over a type parameter keeps tuples and arrays intact
+type ValidFilterList<T, L> = { [I in keyof L]: ValidFilter<T, L[I]> };
+
+/**
+ * Checks a given filter `F` against the item type `T` - including fields of nested objects in dot notation.
+ * Only the keys that are actually used are looked at, instead of listing all possible paths of `T`. So big item types stay cheap.
+ * Arrays are not traversed by paths - use `$elemMatch` to look into their elements.
+ *
+ * Meant for function parameters: `function find<const F>(filter: FilterInput<T, F>)`
+ */
+export type ValidFilter<T, F> =
+  IsAny<T> extends true
+    ? F
+    : {
+        [K in keyof F]: K extends '$and' | '$or' | '$nor'
+          ? F[K] extends readonly unknown[]
+            ? ValidFilterList<T, F[K]>
+            : readonly Filter<T>[] | undefined
+          : K extends keyof T
+            ? ValidCondition<T[K], F[K]> | undefined
+            : K extends `${string}.${string}`
+              ? [FilterPathValue<T, K>] extends [never]
+                ? never
+                : ValidCondition<FilterPathValue<T, K>, F[K]> | undefined
+              : never;
+      };
+
+/** A filter as function parameter: Evaluates to the given filter `F` if it is valid - and otherwise to what would be valid, so the error shows up at the wrong key. */
+// The bare `F` in the true branch is what lets TypeScript infer it. `Filter<T>` is only there for completions.
+export type FilterInput<T, F> = [F] extends [ValidFilter<T, F>] ? F | Filter<T> : ValidFilter<T, F>;
 
 export const LOGICAL_OPERATORS: Set<string> = new Set(['$and', '$or', '$nor']);
 export const FIELD_OPERATORS: Set<string> = new Set([
@@ -218,8 +245,8 @@ function getPath(item: unknown, path: string): unknown {
 }
 
 /** Decides whether an item is part of a filter. Runs on the client and the server. */
-export function matchesFilter<T>(item: T, filter: Filter<T>): boolean {
-  return matchesUntyped(item, filter);
+export function matchesFilter<T, const F>(item: T, filter: FilterInput<T, F>): boolean {
+  return matchesUntyped(item, filter as object);
 }
 
 /** Like matchesFilter, for places where the type of the item is not known. */
@@ -364,6 +391,14 @@ export function validateFilter<T = any>(filter: unknown, path = 'filter', depth 
   }
 
   return filter as Filter<T>;
+}
+
+/**
+ * Checks a filter that is not passed to a function right away - including dot notation:
+ * `const mine = defineFilter<Email>()({ 'owner.id': '123' })`
+ */
+export function defineFilter<T>(): <const F>(filter: FilterInput<T, F>) => Filter<T> {
+  return (filter) => filter as Filter<T>;
 }
 
 /** Combine filters, so that all of them have to match. */

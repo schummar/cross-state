@@ -5,7 +5,7 @@ export * from '@collection/collection';
 export * from '@collection/connection';
 export * from '@collection/directConnection';
 export * from '@collection/filter';
-export { filterSchema } from '@collection/filterSchema';
+export * from '@collection/filterSchema';
 export * from '@collection/inMemoryStore';
 export * from '@collection/server';
 export * from '@collection/store';

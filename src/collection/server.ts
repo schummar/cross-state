@@ -11,7 +11,6 @@ import {
   type DigestEntry,
 } from '@collection/digest';
 import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
-import { canDeriveFilterSchema, filterSchema } from '@collection/filterSchema';
 import { randomId } from '@collection/inMemoryStore';
 import MatchCache from '@collection/matchCache';
 import type {
@@ -23,7 +22,6 @@ import type {
   MutationId,
   RejectReason,
 } from '@collection/protocol';
-import type { StandardSchemaV1 } from '@collection/standardSchema';
 import {
   isConflict,
   type CollectionStore,
@@ -104,7 +102,6 @@ export class ServerCollection<TCollection extends Collection> {
   /** Resolves when the store has been contacted and the server can process messages. */
   readonly ready: Promise<void>;
 
-  protected filterSchema?: StandardSchemaV1<any, GetParam<TCollection, 'query'>>;
   protected isReady = false;
   protected isDisposed = false;
   protected epoch = '';
@@ -122,16 +119,6 @@ export class ServerCollection<TCollection extends Collection> {
   protected waiting: { seq: number; callback: () => void }[] = [];
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
-    const { filter, schema, domain } = options.collection;
-
-    if (filter === undefined && !canDeriveFilterSchema(schema)) {
-      throw new Error(
-        `[${domain}] Can not derive the filter schema from the item schema. Set "filter" explicitly: filterSchema({ ...fields }) - or false to accept any filter.`,
-      );
-    }
-
-    this.filterSchema = filter === false ? undefined : (filter ?? filterSchema(schema));
-
     this.log = new Changelog(options.changelogSize ?? 1000);
 
     const init = (state: { epoch: string; seq: number }) => {
@@ -338,8 +325,8 @@ export class ServerCollection<TCollection extends Collection> {
     let query: GetParam<TCollection, 'query'>;
 
     try {
-      if (this.filterSchema) {
-        let result = this.filterSchema['~standard'].validate(rawQuery);
+      if (collection.filter) {
+        let result = collection.filter['~standard'].validate(rawQuery);
         if (isPromise(result)) {
           result = await result;
         }

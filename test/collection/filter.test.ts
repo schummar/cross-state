@@ -1,9 +1,11 @@
 import {
   andFilters,
+  defineFilter,
   InvalidFilterError,
   matchesFilter,
   validateFilter,
   type Filter,
+  type FilterInput,
 } from '@collection/filter';
 import { describe, expect, expectTypeOf, test } from 'vite-plus/test';
 
@@ -39,7 +41,9 @@ const doc: Doc = {
   ],
 };
 
-const matches = (filter: Filter<Doc>, item: Doc = doc) => matchesFilter(item, filter);
+const matches = <const F>(filter: FilterInput<Doc, F>, item: Doc = doc) =>
+  matchesFilter(item, filter as Filter<Doc>);
+const define = defineFilter<Doc>();
 
 describe('matchesFilter', () => {
   test('an empty filter matches everything', () => {
@@ -233,7 +237,7 @@ describe('matchesFilter', () => {
 
 describe('validateFilter', () => {
   test('accepts everything that Filter allows', () => {
-    const filter: Filter<Doc> = {
+    const filter = define({
       userId: '123',
       folder: { $in: ['inbox', 'sent'], $ne: 'x' },
       size: { $gt: 1, $gte: 1, $lt: 100, $lte: 100 },
@@ -245,7 +249,7 @@ describe('validateFilter', () => {
       'owner.address.city': { $ne: 'Paris' },
       attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 1 } } },
       $and: [{ $or: [{ starred: true }, { $nor: [{ id: 'x' }] }] }],
-    };
+    });
 
     expect(validateFilter(filter)).toBe(filter);
     expect(validateFilter({})).toEqual({});
@@ -332,27 +336,40 @@ describe('types', () => {
     expectTypeOf<{ modifiedOn: { $lt: string } }>().not.toExtend<Filter<Doc>>();
     expectTypeOf<{ $or: { userId: number }[] }>().not.toExtend<Filter<Doc>>();
 
-    expectTypeOf<{ 'owner.name': string }>().toExtend<Filter<Doc>>();
-    expectTypeOf<{ 'owner.address.city': { $in: string[] } }>().toExtend<Filter<Doc>>();
-    expectTypeOf<{ 'meta.details.importedOn': { $lt: Date } }>().toExtend<Filter<Doc>>();
-    expectTypeOf<{ 'meta.details.pages': null }>().toExtend<Filter<Doc>>();
+    // Dot notation is checked where a filter is passed to a function
+    define({ 'owner.name': 'Ann' });
+    define({ 'owner.address.city': { $in: ['Berlin'] }, userId: '1' });
+    define({ 'meta.details.importedOn': { $lt: new Date() } });
+    define({ 'meta.details.pages': null });
+    define({ $or: [{ 'owner.name': 'Ann' }, { $and: [{ 'meta.source': 'x' }] }] });
+    define({ attachments: { $elemMatch: { size: { $gt: 1 }, name: 'a.pdf' } } });
+    expectTypeOf(define({ 'owner.name': 'Ann' })).toEqualTypeOf<Filter<Doc>>();
+
+    // @ts-expect-error wrong type of nested field
+    define({ 'owner.name': 1 });
+    // @ts-expect-error wrong type of nested operand
+    define({ 'meta.details.pages': { $gt: 'x' } });
+    // @ts-expect-error unknown nested field
+    define({ 'owner.nope': 1 });
+    // @ts-expect-error arrays are not traversed
+    define({ 'attachments.name': 'a.pdf' });
+    // @ts-expect-error unknown nested field in $or
+    define({ $or: [{ 'owner.nope': 1 }] });
+    // @ts-expect-error wrong type in $elemMatch
+    define({ attachments: { $elemMatch: { size: 'x' } } });
+    // @ts-expect-error $elemMatch needs an array of objects
+    define({ tags: { $elemMatch: {} } });
+    // @ts-expect-error one wrong key among valid ones
+    define({ userId: '1', 'owner.name': 'Ann', nope: 1 });
+
+    // The plain type only knows direct fields
     expectTypeOf<{ attachments: { $elemMatch: { size: { $gt: number } } } }>().toExtend<
       Filter<Doc>
     >();
-
-    expectTypeOf<{ 'owner.name': number }>().not.toExtend<Filter<Doc>>();
-    expectTypeOf<{ 'meta.details.pages': string }>().not.toExtend<Filter<Doc>>();
     expectTypeOf<{ attachments: { $elemMatch: { size: string } } }>().not.toExtend<Filter<Doc>>();
-
-    // @ts-expect-error unknown nested field
-    const unknownNested: Filter<Doc> = { 'owner.nope': 1 };
-    // @ts-expect-error arrays are not traversed
-    const throughArray: Filter<Doc> = { 'attachments.name': 'a.pdf' };
-    // @ts-expect-error $elemMatch needs an array of objects
-    const elemMatchOnValues: Filter<Doc> = { tags: { $elemMatch: {} } };
-    void unknownNested;
-    void throughArray;
-    void elemMatchOnValues;
+    // @ts-expect-error dot notation needs a function
+    const dotted: Filter<Doc> = { 'owner.name': 'Ann' };
+    void dotted;
 
     // @ts-expect-error unknown field
     const unknownField: Filter<Doc> = { nope: 1 };

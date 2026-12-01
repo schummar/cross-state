@@ -102,9 +102,6 @@ importers:
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
-      valibot:
-        specifier: ^1.5.0
-        version: 1.5.0(typescript@6.0.3)
       vite-plus:
         specifier: 'catalog:'
         version: 1.8.0(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1)(esbuild@0.27.1)(happy-dom@21.0.4)(jiti@2.6.1)(jsdom@27.3.0)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0)
@@ -3661,14 +3658,6 @@ packages:
 
   util-deprecate@1.0.2:
     resolution: {integrity: sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==}
-
-  valibot@1.5.0:
-    resolution: {integrity: sha512-nil6AkP2TChWL43Z5uJ6GTxX01CUA+g8LWUM+N/rB9NBbkUMaUsi9PUNzlUPgoKASgmx9f7eGOYpJ04/fSa6FQ==}
-    peerDependencies:
-      typescript: '>=5'
-    peerDependenciesMeta:
-      typescript:
-        optional: true
 
   vite-plus@1.8.0:
     resolution: {integrity: sha512-jrnrMuVNnWDLMNZ3j8z6Ck4bS9+ml3vx7rj6SdSEJryw03IVEChdGMBtIUebK69UTtE4WkMvFHUR021aZ0Azdw==}
@@ -7254,10 +7243,6 @@ snapshots:
 
   util-deprecate@1.0.2: {}
 
-  valibot@1.5.0(typescript@6.0.3):
-    optionalDependencies:
-      typescript: 6.0.3
-
   vite-plus@1.8.0(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1)(esbuild@0.27.1)(happy-dom@21.0.4)(jiti@2.6.1)(jsdom@27.3.0)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0):
     dependencies:
       '@oxc-project/runtime': 0.159.0
@@ -7274,7 +7259,7 @@ snapshots:
       oxlint: 1.94.0(vite-plus@1.8.0(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1)(esbuild@0.27.1)(happy-dom@21.0.4)(jiti@2.6.1)(jsdom@27.3.0)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))
       tsrs: 7.1.0-beta.tsrs4
       vite: '@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0)'
-      vitest: 5.1.1(@types/node@26.6.11)(@vitest/browser-preview@5.1.1)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))(happy-dom@21.0.4)(jsdom@27.3.0)
+      vitest: 5.1.1(@types/node@26.6.11)(@vitest/browser-preview@5.1.1)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1(vitest@5.1.1))(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))(happy-dom@21.0.4)(jsdom@27.3.0)
     optionalDependencies:
       '@voidzero-dev/vite-plus-darwin-arm64': 1.8.0
       '@voidzero-dev/vite-plus-darwin-x64': 1.8.0
@@ -7335,7 +7320,7 @@ snapshots:
       terser: 5.43.1
       yaml: 2.9.0
 
-  vitest@5.1.1(@types/node@26.6.11)(@vitest/browser-preview@5.1.1)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))(happy-dom@21.0.4)(jsdom@27.3.0):
+  vitest@5.1.1(@types/node@26.6.11)(@vitest/browser-preview@5.1.1)(@vitest/coverage-v8@5.1.1)(@vitest/ui@5.1.1(vitest@5.1.1))(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))(happy-dom@21.0.4)(jsdom@27.3.0):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.1.1(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(@typescript/native-preview@7.0.0-dev.20260707.2)(esbuild@0.27.1)(jiti@2.6.1)(publint@0.3.25)(terser@5.43.1)(typescript@6.0.3)(unrun@0.2.19(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(synckit@0.11.11))(yaml@2.9.0))

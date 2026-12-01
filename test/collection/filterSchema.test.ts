@@ -2,12 +2,18 @@ import { settle } from './fixtures';
 import { createClientCollection } from '@collection/client';
 import { createCollection } from '@collection/collection';
 import { DirectConnection } from '@collection/directConnection';
-import { matchesFilter, validateFilter, type Filter } from '@collection/filter';
-import { filterSchema } from '@collection/filterSchema';
+import {
+  defineFilter,
+  matchesFilter,
+  validateFilter,
+  type Filter,
+  type FilterInput,
+} from '@collection/filter';
+import { createFilterSchema } from '@collection/filterSchema';
 import { InMemoryStore } from '@collection/inMemoryStore';
 import { ServerCollection } from '@collection/server';
 import type { StandardSchemaV1 } from '@collection/standardSchema';
-import * as v from 'valibot';
+import { filterSchema } from '@collection/zod';
 import { describe, expect, expectTypeOf, test, vi } from 'vite-plus/test';
 import { z } from 'zod';
 
@@ -27,14 +33,6 @@ const Doc = z.object({
     .optional(),
 });
 
-const ValibotDoc = v.object({
-  id: v.string(),
-  size: v.number(),
-  tags: v.optional(v.array(v.string())),
-  meta: v.nullable(v.object({ source: v.string() })),
-  attachments: v.array(v.object({ name: v.string(), size: v.number() })),
-});
-
 async function parse<T>(schema: StandardSchemaV1<unknown, T>, value: unknown): Promise<T> {
   const result = await schema['~standard'].validate(value);
 
@@ -46,32 +44,38 @@ async function parse<T>(schema: StandardSchemaV1<unknown, T>, value: unknown): P
 }
 
 const schema = filterSchema(Doc);
-const viaJson = (filter: Filter<Doc>) => parse(schema, JSON.parse(JSON.stringify(filter)));
+const define = defineFilter<Doc>();
+const viaJson = <const F>(filter: FilterInput<Doc, F>) =>
+  parse(schema, JSON.parse(JSON.stringify(filter)));
 
 describe('filterSchema', () => {
   test('has the type of the filter for the model', async () => {
     expectTypeOf(await parse(schema, {})).toEqualTypeOf<Filter<Doc>>();
-    expectTypeOf(filterSchema(ValibotDoc)).toEqualTypeOf<
-      StandardSchemaV1<unknown, Filter<v.InferOutput<typeof ValibotDoc>>>
-    >();
   });
 
   test('accepts all kinds of filters', async () => {
     const filters: Filter<Doc>[] = [
-      {},
-      { userId: '123' },
-      { userId: '123', folder: { $in: ['inbox', 'sent'] }, modifiedOn: { $lt: new Date() } },
-      { size: { $gt: 1, $lte: 5 }, starred: { $ne: true } },
-      { deletedOn: null },
-      { deletedOn: { $exists: false } },
-      { tags: 'work' },
-      { tags: ['work', 'urgent'] },
-      { tags: { $in: ['work'] } },
-      { meta: { source: 'import' } },
-      { 'meta.source': 'import' },
-      { 'meta.source': { $in: ['import', 'manual'] }, 'meta.importedOn': { $lt: new Date() } },
-      { attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 100 } } } },
-      { $or: [{ userId: '1' }, { $and: [{ size: 1 }, { $nor: [{ starred: true }] }] }] },
+      define({}),
+      define({ userId: '123' }),
+      define({
+        userId: '123',
+        folder: { $in: ['inbox', 'sent'] },
+        modifiedOn: { $lt: new Date() },
+      }),
+      define({ size: { $gt: 1, $lte: 5 }, starred: { $ne: true } }),
+      define({ deletedOn: null }),
+      define({ deletedOn: { $exists: false } }),
+      define({ tags: 'work' }),
+      define({ tags: ['work', 'urgent'] }),
+      define({ tags: { $in: ['work'] } }),
+      define({ meta: { source: 'import' } }),
+      define({ 'meta.source': 'import' }),
+      define({
+        'meta.source': { $in: ['import', 'manual'] },
+        'meta.importedOn': { $lt: new Date() },
+      }),
+      define({ attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 100 } } } }),
+      define({ $or: [{ userId: '1' }, { $and: [{ size: 1 }, { $nor: [{ starred: true }] }] }] }),
     ];
 
     for (const filter of filters) {
@@ -154,29 +158,7 @@ describe('filterSchema', () => {
     });
   });
 
-  test('works with valibot', async () => {
-    const valibotSchema = filterSchema(ValibotDoc);
-
-    const filter = {
-      size: { $gt: 1 },
-      tags: 'work',
-      'meta.source': { $in: ['a', 'b'] },
-      attachments: { $elemMatch: { name: 'a.pdf' } },
-    };
-    expect(await parse(valibotSchema, filter)).toEqual(filter);
-
-    for (const invalid of [
-      { nope: 1 },
-      { size: 'big' },
-      { 'meta.nope': 1 },
-      { tags: { $in: [1] } },
-      { attachments: { $elemMatch: { size: 'big' } } },
-    ]) {
-      expect((await valibotSchema['~standard'].validate(invalid)).issues).toBeDefined();
-    }
-  });
-
-  test('works with the schemas of the fields, for libraries that can not be inspected', async () => {
+  test('adapters for other libraries describe the fields themselves', async () => {
     const opaque = <T>(check: (value: unknown) => value is T): StandardSchemaV1<unknown, T> => ({
       '~standard': {
         version: 1,
@@ -186,21 +168,23 @@ describe('filterSchema', () => {
       },
     });
 
-    const fieldSchema = filterSchema<{ id: string; size: number }>({
-      id: opaque((value) => typeof value === 'string'),
-      size: opaque((value) => typeof value === 'number'),
+    const fieldSchema = createFilterSchema<{ id: string; size: number; sizes: number[] }>({
+      id: { schema: opaque((value) => typeof value === 'string') },
+      size: { schema: opaque((value) => typeof value === 'number') },
+      sizes: {
+        schema: opaque((value) => Array.isArray(value)),
+        element: () => ({ schema: opaque((value) => typeof value === 'number') }),
+      },
     });
 
+    expect(await parse(fieldSchema, { sizes: 5 })).toEqual({ sizes: 5 });
+    await expect(parse(fieldSchema, { sizes: 'big' })).rejects.toThrow('filter.sizes:');
     expect(await parse(fieldSchema, { id: 'a', size: { $gt: 1 } })).toEqual({
       id: 'a',
       size: { $gt: 1 },
     });
     await expect(parse(fieldSchema, { size: 'big' })).rejects.toThrow('filter.size: Invalid value');
     await expect(parse(fieldSchema, { nope: 1 })).rejects.toThrow('unknown field');
-
-    expect(() => filterSchema(opaque((value) => typeof value === 'object'))).toThrow(
-      'Can not tell the fields of the schema',
-    );
   });
 });
 
@@ -218,8 +202,24 @@ describe('filter validation of collections', () => {
     });
   }
 
-  test('by default, filters are validated against the item schema', async () => {
+  test('by default, only the structure of filters is checked', async () => {
     const client = connect(createCollection({ domain: 'doc', schema: Doc, id: 'id' }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    expect(await client.get({ nope: 1 })).toEqual([]);
+
+    const query = client.getQuery({ userId: { $regex: '.*' } });
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    expect(query.get().error).toBe('Invalid query: filter.userId.$regex: unknown operator');
+    error.mockRestore();
+  });
+
+  test('with a filter schema, filters are validated against the model', async () => {
+    const client = connect(
+      createCollection({ domain: 'doc', schema: Doc, filter: filterSchema(Doc), id: 'id' }),
+    );
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     const query = client.getQuery({ nope: 1 });
@@ -234,23 +234,7 @@ describe('filter validation of collections', () => {
     error.mockRestore();
   });
 
-  test('filter: false only checks the structure', async () => {
-    const client = connect(
-      createCollection({ domain: 'doc', schema: Doc, filter: false, id: 'id' }),
-    );
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-
-    expect(await client.get({ nope: 1 })).toEqual([]);
-
-    const query = client.getQuery({ userId: { $regex: '.*' } });
-    using _ = query.subscribe(() => undefined);
-    await settle();
-
-    expect(query.get().error).toBe('Invalid query: filter.userId.$regex: unknown operator');
-    error.mockRestore();
-  });
-
-  test('a custom filter schema can be passed', async () => {
+  test('the filter schema can cover only a part of the model', async () => {
     const client = connect(
       createCollection({
         domain: 'doc',
@@ -269,24 +253,5 @@ describe('filter validation of collections', () => {
 
     expect(query.get().error).toBe('Invalid query: filter.size: unknown field');
     error.mockRestore();
-  });
-
-  test('the server refuses to start if it can not derive the filter schema', () => {
-    const schema: StandardSchemaV1<unknown, { id: string }> = {
-      '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as any }) },
-    };
-    const collection = createCollection({ domain: 'opaque', schema, id: 'id' });
-
-    expect(
-      () => new ServerCollection({ collection, store: new InMemoryStore({ collection }) }),
-    ).toThrow('[opaque] Can not derive the filter schema from the item schema');
-
-    expect(
-      () =>
-        new ServerCollection({
-          collection: { ...collection, filter: false },
-          store: new InMemoryStore({ collection }),
-        }),
-    ).not.toThrow();
   });
 });

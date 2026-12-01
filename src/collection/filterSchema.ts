@@ -6,83 +6,40 @@ import {
   type Filter,
 } from '@collection/filter';
 import type { StandardSchemaV1 } from '@collection/standardSchema';
-import { isObject, isPlainObject } from '@lib/helpers';
+import { isPlainObject } from '@lib/helpers';
 
-type FieldSchemas = Record<string, StandardSchemaV1<any, any>>;
+/** What is known about a field of an item. Nested parts are given as functions, so recursive models are possible. */
+export interface FilterField {
+  /** Validates values of the field */
+  schema: StandardSchemaV1<any, any>;
+  /** If the field holds an object: Its fields. Makes them addressable in dot notation. */
+  fields?: () => FilterFields | undefined;
+  /** If the field holds an array: Its elements. */
+  element?: () => FilterField | undefined;
+}
+
+export type FilterFields = Record<string, FilterField>;
 
 const MAX_DEPTH = 8;
 
-function isSchema(value: unknown): value is StandardSchemaV1<any, any> {
-  return (
-    (isObject(value) || typeof value === 'function') &&
-    isObject((value as any)['~standard']) &&
-    typeof (value as any)['~standard'].validate === 'function'
-  );
-}
+function resolveField(fields: FilterFields, key: string, path: string): FilterField {
+  let field: FilterField | undefined;
+  let current: FilterFields | undefined = fields;
 
-/**
- * Standard Schema itself does not tell what a schema consists of. But the common libraries expose it in similar ways:
- * - the fields of an object: `shape` (zod), `entries` (valibot)
- * - the elements of an array: `element` (zod), `item` (valibot)
- * - what is inside of optional(), nullable() etc.: `unwrap()` (zod), `wrapped` (valibot)
- */
-function getFields(schema: any): FieldSchemas | undefined {
-  const fields = schema.shape ?? schema.entries;
-  return isPlainObject(fields) && Object.values(fields).every(isSchema)
-    ? (fields as FieldSchemas)
-    : undefined;
-}
+  for (const part of key.split('.')) {
+    field = current && Object.hasOwn(current, part) ? current[part] : undefined;
 
-function getElement(schema: any): StandardSchemaV1<any, any> | undefined {
-  const element = schema.element ?? schema.item;
-  return isSchema(element) ? element : undefined;
-}
-
-function unwrap(schema: any): StandardSchemaV1<any, any> {
-  for (let depth = 0; depth < MAX_DEPTH; depth++) {
-    if (getFields(schema) || getElement(schema)) {
-      break;
-    }
-
-    const inner: unknown = typeof schema.unwrap === 'function' ? schema.unwrap() : schema.wrapped;
-
-    if (!isSchema(inner)) {
-      break;
-    }
-
-    schema = inner;
-  }
-
-  return schema;
-}
-
-function resolveField(
-  fields: FieldSchemas,
-  key: string,
-  path: string,
-): { schema: StandardSchemaV1<any, any>; element?: StandardSchemaV1<any, any> } {
-  const parts = key.split('.');
-  let schema: StandardSchemaV1<any, any> | undefined;
-  let current: FieldSchemas | undefined = fields;
-
-  for (const part of parts) {
-    schema = current && Object.hasOwn(current, part) ? current[part] : undefined;
-
-    if (!schema) {
+    if (!field) {
       throw new InvalidFilterError(`${path}: unknown field`);
     }
 
-    current = getFields(unwrap(schema));
+    current = field.fields?.();
   }
 
-  return { schema: schema!, element: getElement(unwrap(schema)) };
+  return field!;
 }
 
-async function parseOperand(
-  field: ReturnType<typeof resolveField>,
-  value: unknown,
-  path: string,
-): Promise<unknown> {
+async function parseOperand(field: FilterField, value: unknown, path: string): Promise<unknown> {
   if (value === null) {
     // null is always allowed: It also asks for fields that are not there.
     return null;
@@ -94,9 +51,11 @@ async function parseOperand(
     return result.value;
   }
 
-  if (field.element && !Array.isArray(value)) {
+  const element = Array.isArray(value) ? undefined : field.element?.();
+
+  if (element) {
     // Array fields can also be compared with a single element
-    const elementResult = await unwrap(field.element)['~standard'].validate(value);
+    const elementResult = await element.schema['~standard'].validate(value);
 
     if (!elementResult.issues) {
       return elementResult.value;
@@ -110,7 +69,7 @@ async function parseOperand(
 
 async function parseFilter(
   filter: unknown,
-  fields: FieldSchemas,
+  fields: FilterFields,
   path: string,
   depth: number,
 ): Promise<Record<string, unknown>> {
@@ -183,7 +142,7 @@ async function parseFilter(
           operand.map((option, index) => parseOperand(field, option, `${operatorPath}[${index}]`)),
         );
       } else if (operator === '$elemMatch') {
-        const elementFields = field.element && getFields(unwrap(field.element));
+        const elementFields = field.element?.()?.fields?.();
 
         if (!elementFields) {
           throw new InvalidFilterError(`${operatorPath}: only possible for arrays of objects`);
@@ -201,34 +160,14 @@ async function parseFilter(
   return parsed;
 }
 
-/** @returns whether a filter schema can be derived from the schema */
-export function canDeriveFilterSchema(schema: unknown): boolean {
-  return isSchema(schema) && !!getFields(unwrap(schema));
-}
-
 /**
- * Creates the schema for filters of a collection from the schema of its items.
- * The server then only accepts filters that address known fields and whose values are valid for these fields.
- * Values pass through the schema of their field - so schemas that coerce (e.g. `z.coerce.date()`) restore values that a transport has turned into something else.
+ * Creates a schema for filters from a description of the fields of an item.
+ * Only filters that address known fields and whose values are valid for these fields pass.
+ * Values pass through the schema of their field - so schemas that coerce restore values that a transport has turned into something else.
  *
- * Works with object schemas of libraries that expose their fields, like zod and valibot.
- * For anything else, pass the schemas of the fields: `filterSchema({ id: ..., name: ... })`
+ * This is the building block for adapters of schema libraries, like `cross-state/collection/zod`.
  */
-export function filterSchema<T>(
-  model: StandardSchemaV1<any, T>,
-): StandardSchemaV1<unknown, Filter<T>>;
-export function filterSchema<T>(fields: {
-  [K in keyof T]-?: StandardSchemaV1<any, T[K]>;
-}): StandardSchemaV1<unknown, Filter<T>>;
-export function filterSchema<T>(model: unknown): StandardSchemaV1<unknown, Filter<T>> {
-  const fields = isSchema(model) ? getFields(unwrap(model)) : (model as FieldSchemas);
-
-  if (!fields || !Object.values(fields).every(isSchema)) {
-    throw new Error(
-      'Can not tell the fields of the schema. Pass the schemas of the fields instead: filterSchema({ id: ..., name: ... })',
-    );
-  }
-
+export function createFilterSchema<T>(fields: FilterFields): StandardSchemaV1<unknown, Filter<T>> {
   return {
     '~standard': {
       version: 1,
