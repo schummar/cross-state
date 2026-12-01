@@ -143,6 +143,7 @@ export default defineConfig({
       'collection/index': 'src/collection/index.ts',
       'collection/react': 'src/collection/useCollection.ts',
       'collection/zod': 'src/collection/zod.ts',
+      'collection/mongodb': 'src/collection/mongodb.ts',
     },
     platform: 'neutral',
     sourcemap: true,

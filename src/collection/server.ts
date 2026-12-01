@@ -114,6 +114,7 @@ export class ServerCollection<TCollection extends Collection> {
   /** Last processed mutation per client. Makes resent mutations idempotent. */
   protected mutations: Map<string, number> = new Map();
   protected cancelBackplane?: () => void;
+  protected cancelWatch?: () => void;
   protected watermarkTimer?: ReturnType<typeof setTimeout>;
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
@@ -125,6 +126,14 @@ export class ServerCollection<TCollection extends Collection> {
       this.epoch = state.epoch;
       this.log = new Changelog(options.changelogSize ?? 1000, state.seq);
       this.isReady = true;
+
+      this.cancelWatch = options.store.watch?.((event) => {
+        if (event === 'reset') {
+          void this.reset();
+        } else {
+          this.applyChange(event);
+        }
+      });
 
       this.cancelBackplane = options.backplane?.subscribe(options.collection.domain, (message) => {
         const { node, change } = message as BackplaneMessage<TCollection>;
@@ -233,6 +242,7 @@ export class ServerCollection<TCollection extends Collection> {
   dispose(): void {
     this.isDisposed = true;
     this.cancelBackplane?.();
+    this.cancelWatch?.();
     clearTimeout(this.watermarkTimer);
     clearTimeout(this.gapTimer);
 
@@ -758,6 +768,24 @@ export class ServerCollection<TCollection extends Collection> {
   ///////////////////////////////////////////////////////////////////////////////
   // Changes
   ///////////////////////////////////////////////////////////////////////////////
+
+  /** The store has lost track of changes. We can't tell what clients have missed, so they have to find out themselves. */
+  protected async reset(): Promise<void> {
+    try {
+      const state = await this.options.store.getState();
+
+      if (this.isDisposed) {
+        return;
+      }
+
+      this.epoch = state.epoch;
+      this.log.reset(Math.max(state.seq, this.log.end));
+      this.resync();
+      this.runWaiting();
+    } catch (error) {
+      console.error(`[${this.options.collection.domain}] Failed to reset:`, error);
+    }
+  }
 
   /** A change that was made through this node */
   protected publish(change: StoreChange<TCollection>): void {

@@ -56,12 +56,22 @@ export interface CollectionStore<TCollection extends Collection> {
     options?: StoreWriteOptions,
   ): MaybePromise<StoreChange<TCollection> | StoreConflict>;
 
+  /**
+   * Optional: For stores that notice changes themselves - no matter who made them. E.g. via MongoDB change streams.
+   * Replaces a backplane: Every server that uses the store learns about the changes of all others and even about changes that bypassed the servers.
+   * Changes have to be reported in the order of their sequence numbers.
+   */
+  watch?(listener: (event: StoreEvent<TCollection>) => void): () => void;
+
   /** @returns null if the item does not exist */
   delete(
     id: GetIdType<TCollection>,
     options?: StoreWriteOptions,
   ): MaybePromise<StoreChange<TCollection> | StoreConflict | null>;
 }
+
+/** A change that the store has observed - or 'reset' if it can't tell anymore what has changed. */
+export type StoreEvent<TCollection extends Collection> = StoreChange<TCollection> | 'reset';
 
 export function isConflict(value: unknown): value is StoreConflict {
   return typeof value === 'object' && value !== null && 'conflict' in value;

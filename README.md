@@ -408,3 +408,59 @@ Inside `<WorkingCopy>` every component and hook of the form works as usual but r
 - Copies nest; `apply()` writes one level up.
 - `useWorkingCopy()` returns the same copy from any component inside it, where `useForm()` also returns the copy's context. A `ref` on `<WorkingCopy>` receives it too.
 - The copy shares the surrounding `<form>` element and, once `form.validate()` was called on it, writes its errors to that element's inputs. Pressing Enter in a copy's input submits that form. Inputs rendered through a portal are outside the form element: native validity (`reportValidity: 'browser'` bubbles, `:invalid`) does not reach them, so rely on `errors` / `data-invalid` there.
+
+## Collections
+
+_Experimental._ A collection keeps a set of items in sync between a server and its clients: clients subscribe to queries, get the matching items, and receive every later change live. Reconnects, offline phases, optimistic updates and per-user access rules are handled for you.
+
+```tsx
+// shared.ts - used by server and client
+import { createCollection } from 'cross-state/collection';
+import { z } from 'zod'; // or any other Standard Schema library
+
+export const Todo = z.object({
+  id: z.string(),
+  userId: z.string(),
+  title: z.string(),
+  done: z.boolean(),
+});
+
+export const todos = createCollection({
+  domain: 'todos',
+  schema: Todo,
+  id: 'id',
+  auth: (user: { id: string }) => ({ userId: user.id }), // users only see their own todos
+  authorizeWrite: ({ oldItem, newItem }, user) =>
+    (oldItem ?? newItem)?.userId === user.id && (newItem ?? oldItem)?.userId === user.id,
+});
+
+// server.ts - everything is imported from 'cross-state/collection', the hook from 'cross-state/collection/react'
+const server = new ServerCollection({
+  collection: todos,
+  store: new InMemoryStore({ collection: todos }),
+});
+
+new WebSocketServer({ port: 8080 }).on('connection', (socket, request) => {
+  server.connect(new WebSocketServerConnection(socket, authenticate(request)));
+});
+
+// client.tsx
+const client = createClientCollection({
+  collection: todos,
+  connection: new WebSocketClientConnection({ url: 'ws://localhost:8080' }),
+  storage: localStorage, // optional: work offline, survive reloads
+});
+
+function OpenTodos() {
+  const open = useCollection(client, { query: { done: false } }); // live, typed, kept up to date
+
+  return open.map((todo) => (
+    // visible immediately, confirmed by the server later - or rolled back
+    <li key={todo.id} onClick={() => client.update({ ...todo, done: true })}>
+      {todo.title}
+    </li>
+  ));
+}
+```
+
+See [docs/collections.md](docs/collections.md) for queries, authorization, offline support, multiple servers and how it works.

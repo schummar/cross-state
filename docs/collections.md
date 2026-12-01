@@ -1,0 +1,560 @@
+# Collections
+
+_Experimental - the API may still change._
+
+A collection is a set of items that lives on a server and is kept in sync with any number of clients.
+
+- Clients subscribe to **queries** and get exactly the matching items - a whole collection or a tiny part of it.
+- Every later change arrives **live**: new items, updates, deletes, and items that start or stop matching a query.
+- After a **reconnect** or a longer **offline** phase, clients catch up with what they missed instead of loading everything again.
+- Writes are **optimistic**: visible at once, confirmed by the server later, rolled back if refused.
+- The server decides per user what can be **read and written**.
+- Queries and items are **typed end to end**.
+
+```
+npm install cross-state
+```
+
+| Import                           | Contains                                 |
+| -------------------------------- | ---------------------------------------- |
+| `cross-state/collection`         | everything for client and server         |
+| `cross-state/collection/react`   | `useCollection`, `useCollectionQuery`    |
+| `cross-state/collection/zod`     | `filterSchema` (optional, needs `zod`)   |
+| `cross-state/collection/mongodb` | `MongoStore` (optional, needs `mongodb`) |
+
+## Quick start
+
+### Define a collection
+
+The definition is shared by client and server. Items are described by a schema of any library that implements [Standard Schema](https://standardschema.dev) - zod, valibot, arktype and others.
+
+```ts
+// shared/todos.ts
+import { createCollection } from 'cross-state/collection';
+import { z } from 'zod';
+
+export type Todo = z.infer<typeof Todo>;
+export const Todo = z.object({
+  id: z.string(),
+  userId: z.string(),
+  title: z.string(),
+  done: z.boolean(),
+  dueOn: z.date().optional(),
+});
+
+export const todos = createCollection({
+  domain: 'todos', // unique name, used to route messages
+  schema: Todo,
+  id: 'id', // the field that identifies an item
+  authorizeWrite: false, // let everybody write - see "Authorization" for real rules
+});
+```
+
+### Start a server
+
+A `ServerCollection` connects a collection with a store. Every incoming socket becomes a connection.
+
+```ts
+// server.ts
+import { todos } from './shared/todos';
+import {
+  InMemoryStore,
+  ServerCollection,
+  ServerCollectionHub,
+  WebSocketServerConnection,
+} from 'cross-state/collection';
+import { WebSocketServer } from 'ws';
+
+const todoServer = new ServerCollection({
+  collection: todos,
+  store: new InMemoryStore({ collection: todos }),
+});
+
+// A hub bundles several collections, so they share one socket per client
+const hub = new ServerCollectionHub({ collections: [todoServer] });
+
+new WebSocketServer({ port: 8080 }).on('connection', (socket, request) => {
+  const user = authenticate(request); // your own logic
+  hub.connect(new WebSocketServerConnection(socket, user));
+});
+```
+
+With a single collection you can skip the hub and call `todoServer.connect(connection)` directly.
+
+### Connect a client
+
+```ts
+// client.ts
+import { todos } from './shared/todos';
+import { createClientCollection, WebSocketClientConnection } from 'cross-state/collection';
+
+const connection = new WebSocketClientConnection({ url: 'ws://localhost:8080' });
+
+export const todoClient = createClientCollection({ collection: todos, connection });
+```
+
+The connection reconnects on its own, with an increasing delay (`reconnectDelay`, `maxReconnectDelay`). Without `url` it connects to the current origin. Several client collections can share one connection.
+
+### Use it
+
+```tsx
+import { useCollection } from 'cross-state/collection/react';
+
+function OpenTodos({ userId }: { userId: string }) {
+  const open = useCollection(todoClient, { query: { userId, done: false } });
+
+  return (
+    <ul>
+      {open.map((todo) => (
+        <li key={todo.id} onClick={() => todoClient.update({ ...todo, done: true })}>
+          {todo.title}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+That is the whole setup. The component renders the matching todos, re-renders when any client or the server changes one of them, and a todo disappears from the list the moment it is done - because it no longer matches `done: false`.
+
+Without React:
+
+```ts
+const items = await todoClient.get({ done: false }); // once
+
+const query = todoClient.getQuery({ done: false }); // live
+const cancel = query.subscribe(({ items, status }) => console.log(status, items));
+```
+
+A query is a regular cross-state store. It is active - subscribed on the server - as long as it has subscribers.
+
+## Queries
+
+Queries are filters in a subset of the MongoDB query language. They are checked against the item type, evaluated the same way on client and server, and can be passed to a database as they are.
+
+```ts
+todoClient.get({
+  userId: '123',
+  title: { $in: ['Milk', 'Bread'] },
+  dueOn: { $lt: new Date() },
+});
+```
+
+| Operator                     | Meaning                                                     |
+| ---------------------------- | ----------------------------------------------------------- |
+| `field: value`, `$eq`        | equal                                                       |
+| `$ne`                        | not equal                                                   |
+| `$in`, `$nin`                | equal to any / none of the values                           |
+| `$gt`, `$gte`, `$lt`, `$lte` | comparisons of numbers, strings, dates, bigints, booleans   |
+| `$exists`                    | whether the field is present                                |
+| `$elemMatch`                 | for arrays of objects: one element matches the given filter |
+| `$and`, `$or`, `$nor`        | combine filters                                             |
+
+All conditions of a filter have to be met. `{}` matches everything.
+
+A few rules, all taken from MongoDB:
+
+- **Arrays**: a condition on an array field matches if any element matches. `{ tags: 'work' }` finds items whose `tags` contain `'work'`. An array as value compares the whole array.
+- **null** also matches fields that are not there: `{ dueOn: null }` finds todos without a due date.
+- **Comparisons are strict.** Values of different types are never equal, greater or less. A date only compares with a date.
+
+### Nested objects and arrays of objects
+
+Fields of nested objects are addressed in dot notation. To look into the elements of an array, use `$elemMatch` - it requires a single element to meet all conditions.
+
+```ts
+client.get({
+  'owner.address.city': { $in: ['Berlin', 'Paris'] },
+  attachments: { $elemMatch: { name: 'a.pdf', size: { $gt: 100 } } },
+});
+```
+
+Dot notation leads through objects only, not through arrays.
+
+Dotted keys are type checked wherever a filter is passed to a function (`get`, `getQuery`, `useCollection`, `matchesFilter`). The plain type `Filter<T>` only knows the direct fields of an item. For a filter that is created somewhere else, `defineFilter` does the check:
+
+```ts
+import { defineFilter } from 'cross-state/collection';
+
+const inBerlin = defineFilter<Doc>()({ 'owner.address.city': 'Berlin' });
+```
+
+### No sorting, no limits
+
+A query describes _which_ items you want, not their order or number. Sort and slice on the client - the items are there anyway. To keep the amount of data small, narrow the filter (a date range, a folder, an owner).
+
+## Query state
+
+`useCollection` returns the items. `useCollectionQuery` - and `query.get()` on a query - return the full state:
+
+```tsx
+import { useCollectionQuery } from 'cross-state/collection/react';
+
+const { items, status, isSyncing, isInitialized, error } = useCollectionQuery(todoClient, {
+  query: { done: false },
+});
+```
+
+| `status`    | Meaning                                            |
+| ----------- | -------------------------------------------------- |
+| `'pending'` | nothing is known yet                               |
+| `'local'`   | items are available locally, but might be outdated |
+| `'synced'`  | in sync with the server and receiving live changes |
+
+- `isInitialized` is true as soon as there are items to show (`status !== 'pending'`).
+- `isSyncing` is true while the query is being synchronized with the server - initially and after each reconnect.
+- `error` is set if the server refused the query.
+
+`client.get(filter)` resolves as soon as the query is in sync. While offline it resolves with local items, if there are any.
+
+Other things a client knows without asking the server:
+
+```ts
+client.getItem('42'); // a single item, if it is known locally
+client.items; // all local items
+client.pending; // writes that are not confirmed yet
+```
+
+## Writes
+
+```ts
+client.update({ id: '42', userId: '1', title: 'Buy milk', done: false }); // create or replace
+client.delete('42');
+```
+
+Both are optimistic: The change shows up in all local queries immediately. The server confirms it later - or refuses it, in which case the change is rolled back.
+
+```ts
+import { CollectionRejectError } from 'cross-state/collection';
+
+try {
+  await client.update(todo); // resolves when the server has confirmed
+} catch (error) {
+  if (error instanceof CollectionRejectError) {
+    error.rejection.reason; // 'invalid' | 'forbidden' | 'conflict' | 'error'
+  }
+}
+```
+
+You don't have to await the result. A central place for failures is `onReject`:
+
+```ts
+createClientCollection({
+  collection: todos,
+  connection,
+  onReject: ({ type, id, reason }) => toast(`Could not ${type} ${id}: ${reason}`),
+});
+```
+
+What you get without doing anything:
+
+- Writes made **offline** are queued and sent when the connection is back, in order.
+- A write whose confirmation got lost is sent again, but **not applied twice**.
+- While a write is pending, it wins over changes that arrive from the server, so the UI does not flicker.
+- Items keep their position in a list while they have pending changes.
+
+### Write policies
+
+By default, the last write that reaches the server wins. With `rejectStale`, a write is refused with `'conflict'` if the item has changed since the client has last seen it:
+
+```ts
+new ServerCollection({ collection: todos, store, writePolicy: 'rejectStale' });
+```
+
+### Writing on the server
+
+```ts
+await todoServer.put({ id: '42', userId: '1', title: 'Created by a job', done: false });
+await todoServer.delete('42');
+```
+
+Changes made this way reach all clients like any other change. They are not subject to `authorizeWrite`.
+
+## Authorization
+
+Access rules are part of the collection definition and are enforced on the server.
+
+```ts
+interface User {
+  id: string;
+  isAdmin?: boolean;
+}
+
+export const todos = createCollection({
+  domain: 'todos',
+  schema: Todo,
+  id: 'id',
+
+  // What a user can read: a filter that is added to every query
+  auth: (user: User) => (user.isAdmin ? true : { userId: user.id }),
+
+  // What a user can write
+  authorizeWrite: ({ oldItem, newItem }, user: User) =>
+    !!user.isAdmin ||
+    ((!oldItem || oldItem.userId === user.id) && (!newItem || newItem.userId === user.id)),
+});
+```
+
+The user is whatever you pass to the connection: `new WebSocketServerConnection(socket, user)`.
+
+**Reading.** `auth` returns a filter. Users only ever get items that match it, whatever they ask for - including live changes. If a todo is handed over to somebody else, it disappears for the previous owner and appears for the new one. Return `true` to allow everything and `false` to allow nothing. Without `auth`, everything can be read.
+
+**Writing.** Without `authorizeWrite`, clients can not write at all. The function gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `authorizeWrite: false` turns the check off and allows every write.
+
+### Filter validation
+
+The server never trusts a filter. By default it checks the structure: only the supported operators, nothing hidden in values. That is enough to keep clients from smuggling anything into a database query - but it lets them query every field that is stored, and values have to arrive in the right type.
+
+To restrict filters to the fields and value types of your model, pass a filter schema:
+
+```ts
+import { filterSchema } from 'cross-state/collection/zod';
+
+export const todos = createCollection({
+  domain: 'todos',
+  schema: Todo,
+  filter: filterSchema(Todo), // or filterSchema(Todo.pick({ ... })) to allow fewer fields
+  id: 'id',
+});
+```
+
+Now a query for an unknown field or with a value of the wrong type is refused. Values also pass through the schema of their field, so a model with `z.coerce.date()` gets its dates back even if the transport has turned them into strings.
+
+`filter` accepts any Standard Schema that produces a filter. For other libraries, `createFilterSchema` does the work - you only describe the fields:
+
+```ts
+import { createFilterSchema } from 'cross-state/collection';
+
+const filter = createFilterSchema<Todo>({
+  id: { schema: idSchema },
+  title: { schema: titleSchema },
+  tags: { schema: tagsSchema, element: () => ({ schema: tagSchema }) }, // arrays
+  owner: { schema: ownerSchema, fields: () => ({ name: { schema: nameSchema } }) }, // nested objects
+});
+```
+
+## Offline and persistence
+
+Pass a storage, and the client becomes local-first:
+
+```ts
+createClientCollection({
+  collection: todos,
+  connection,
+  storage: localStorage,
+  storageKey: `todos:${user.id}:`, // keep the data of different users apart
+});
+```
+
+- Items, sync positions and pending writes **survive a reload**.
+- Queries that were used before show their items **immediately** (`status: 'local'`), also without a connection.
+- After the reload, the client only fetches **what has changed**.
+- Writes that were made offline in an earlier session are sent first.
+
+`storage` is anything with `getItem`, `setItem`, `removeItem` and a way to list keys (`keys()`, `length`/`key()` or `listItems()`); methods may be async. `localStorage` works as it is; for larger amounts of data use an IndexedDB wrapper.
+
+| Option       | Default                            | Meaning                                                    |
+| ------------ | ---------------------------------- | ---------------------------------------------------------- |
+| `storageKey` | `cross-state:collection:<domain>:` | prefix of all keys                                         |
+| `retention`  | `{ days: 7 }`                      | how long data of queries that are not used anymore is kept |
+
+`await client.ready` resolves when persisted data has been loaded, `await client.flushStorage()` when everything has been written.
+
+## Staying consistent
+
+After a connection loss, clients catch up on their own. There is nothing to configure and nothing to call:
+
+- For **short gaps**, the server replays what the client has missed from a log of recent changes.
+- For **long gaps** - or after a server restart - the client gets everything that is newer than what it has, and then compares a fingerprint of its items with the server. Only if they differ, both sides narrow down where, and the client fetches or drops exactly those items.
+- If the server comes back with **different data**, clients notice and start over.
+
+Deleted items and items that no longer match a query are found this way too. Your data does not need tombstones or soft deletes.
+
+### Changes behind the server's back
+
+With [MongoDB](#mongodb), changes that bypass the server - a script that writes to the database directly - are forwarded live like any other change. Stores that can not watch their data, like `InMemoryStore`, do not notice them. They are picked up when clients revalidate:
+
+```ts
+todoServer.resync(); // server: ask all clients to revalidate now
+todoClient.resync(); // client: revalidate all active queries now
+
+createClientCollection({ collection: todos, connection, verifyInterval: { minutes: 10 } }); // periodically
+```
+
+A revalidation of a consistent state costs one round trip and transfers no items.
+
+By default the fingerprint covers ids and versions. That finds outside inserts and deletes. To also find outside edits that did not change an item's version, let it cover the content:
+
+```ts
+new ServerCollection({ collection: todos, store, verify: 'content' });
+```
+
+## Multiple servers
+
+Several server nodes can serve the same store. With [MongoDB](#mongodb) that works out of the box. For other stores, a backplane tells each node about the changes of the others, so every client gets every change, whichever node it is connected to. Clients can switch nodes at any time.
+
+```ts
+new ServerCollection({ collection: todos, store, backplane });
+```
+
+A backplane is two methods on top of anything that can publish and subscribe:
+
+```ts
+interface Backplane {
+  publish(domain: string, message: unknown): void;
+  subscribe(domain: string, listener: (message: unknown) => void): () => void;
+}
+```
+
+`InMemoryBackplane` connects nodes within one process, which is mostly useful for tests. An implementation for Redis would publish to a channel per domain and has to serialize messages in a way that preserves types like `Date`.
+
+Messages may arrive out of order - nodes put them back in order before they forward them. If a message gets lost, the node notices the gap, waits for `gapTimeout` and then asks its clients to revalidate.
+
+## MongoDB
+
+`MongoStore` keeps the items in a MongoDB collection. It needs a replica set (a single node is enough), because it relies on transactions and change streams.
+
+```ts
+import { MongoStore } from 'cross-state/collection/mongodb';
+import { MongoClient } from 'mongodb';
+
+const mongo = await MongoClient.connect('mongodb://localhost:27017/app?replicaSet=rs0');
+
+const todoServer = new ServerCollection({
+  collection: todos,
+  store: new MongoStore({ collection: todos, client: mongo }),
+});
+```
+
+That is all it takes to get:
+
+- **Queries that run in the database.** Filters are passed on to MongoDB as they are - they already are MongoDB queries. Add the indexes your queries need, as for any MongoDB collection.
+- **Multiple servers without a backplane.** Every server that uses the collection learns about the changes of the others through a change stream.
+- **Changes by other applications, live.** A script, an admin tool or another service that writes to the collection directly - clients get those inserts, updates and deletes like any other change. No `resync` needed.
+
+Documents are your items, unchanged, plus a version field (`_v`). The id of an item is also used as `_id`. A collection that already has documents can be used as it is, provided `_id` holds the id of each item.
+
+| Option           | Default                           |                                                                                 |
+| ---------------- | --------------------------------- | ------------------------------------------------------------------------------- |
+| `client`         |                                   | A connected `MongoClient`                                                       |
+| `db`             | database of the connection string | Name of the database                                                            |
+| `name`           | `domain` of the collection        | Name of the MongoDB collection                                                  |
+| `versionField`   | `'_v'`                            | Field that holds the version of a document. Not part of the items.              |
+| `metaCollection` | `'cross-state.meta'`              | Collection that holds one small document per collection: its sequence counter   |
+| `setup`          | `true`                            | Create the collection and the index on the version field, and enable pre-images |
+| `onError`        |                                   | Called when the change stream fails. It is re-opened and clients revalidate.    |
+
+Things to know:
+
+- **Set a `filter` schema.** Without it, clients can filter on every field that is stored in a document - also on fields that your item schema would never send to them. See [Filter validation](#filter-validation).
+- **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers.
+- **Pre-images are enabled on the collection** (`changeStreamPreAndPostImages`). They tell which queries a document has left when it was changed elsewhere. With `setup: false`, enable them yourself.
+- **Call `store.close()`** on shutdown to stop the change stream.
+
+## Server options
+
+```ts
+new ServerCollection({ collection, store, ...options });
+```
+
+| Option              | Default           | Meaning                                                                                           |
+| ------------------- | ----------------- | ------------------------------------------------------------------------------------------------- |
+| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query                                |
+| `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                   |
+| `verify`            | `'version'`       | what revalidation covers: `'version'` (ids and versions) or `'content'`                           |
+| `writePolicy`       | `'lastWriteWins'` | or `'rejectStale'`                                                                                |
+| `backplane`         | -                 | connects multiple nodes                                                                           |
+| `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable |
+| `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate   |
+
+`server.dispose()` stops timers and the backplane subscription.
+
+## Custom transports
+
+The WebSocket connections serialize messages as JSON that preserves dates, maps, sets and bigints. To use something else, extend `ClientConnection` and `ServerConnection`:
+
+```ts
+import { ClientConnection, type CollectionUpMessage } from 'cross-state/collection';
+
+class MyClientConnection extends ClientConnection {
+  constructor(private transport: MyTransport) {
+    super();
+    transport.onOpen(() => this.setConnected(true));
+    transport.onClose(() => this.setConnected(false));
+    transport.onMessage(([domain, messages]) => this.receive(domain, messages));
+  }
+
+  send(domain: string, messages: CollectionUpMessage[]) {
+    this.transport.send([domain, messages]);
+  }
+}
+```
+
+The server side is the same with `ServerConnection`: call `this.receive(domain, messages)` for incoming messages, implement `send`, set `this.user`, and call `this.notifyClose()` when the connection ends. A server connection stands for one session - after a reconnect, create a new one.
+
+A transport should preserve the types of values. If it can't, use a filter schema that coerces (see "Filter validation") - the item schema already does the same for items.
+
+### Testing
+
+`DirectConnection` connects a client and a server in the same process and can simulate connection losses:
+
+```ts
+import { DirectConnection } from 'cross-state/collection';
+
+const link = new DirectConnection({ user, accept: (connection) => hub.connect(connection) });
+const client = createClientCollection({ collection: todos, connection: link.client });
+
+link.disconnect();
+// ... change things on both sides ...
+link.connect();
+```
+
+## Custom stores
+
+A store holds the items and gives every change a sequence number that increases across the whole collection. That number is the version of the item. `InMemoryStore` is the built-in implementation; it takes `initialData` and can be shared by several nodes of one process.
+
+```ts
+interface CollectionStore {
+  getState(): { epoch: string; seq: number };
+  list(filter, since: number | null): Iterable<{ item; v: number }>; // matching items with v > since
+  get(id): { item; v: number } | null;
+  put(item, options?: { ifVersion?: number | null }): Change | { conflict: true };
+  delete(id, options?: { ifVersion?: number | null }): Change | { conflict: true } | null;
+  listVersions?(filter): Iterable<{ id; v: number }>; // optional, speeds up revalidation
+  watch?(listener: (event: Change | 'reset') => void): () => void; // optional, see below
+}
+```
+
+All methods may be async, `list` may return an async iterable. `epoch` identifies the lifetime of the sequence: it has to change whenever versions can not be compared with earlier ones anymore, e.g. after restoring a backup.
+
+A store that notices changes itself - whoever made them - can report them through `watch`, in the order of their sequence numbers. Servers then need no backplane. `'reset'` tells them that the store has lost track, which makes clients revalidate.
+
+## How it works
+
+**Versions.** Every change gets the next number of a sequence that is shared by the whole collection. An item's version is the number of its latest change. A client remembers how far it has come - its cursor - per query.
+
+**Live changes.** The server evaluates each change against the queries of each connection. If the new state matches, the item is sent. If only the old state matched, the client is told to remove it. That is how deletes, items leaving a query and permission changes look the same to a client.
+
+**Catching up** happens in up to three steps, cheapest first:
+
+1. _Changelog._ Each node keeps its latest changes in memory. If the client's cursor is within that range, the node knows exactly what the client has missed - including removals - without touching the store.
+2. _Delta._ Otherwise the store is asked for all matching items with a version above the cursor.
+3. _Digest._ What a delta can not show is what is gone. So the server adds a fingerprint - count and hash - of the ids and versions of all matching items. The client computes the same over its own. If they are equal, it is done. If not, the client sends one hash per bucket of its items, the server answers with the contents of the buckets that differ, and the client fetches or removes exactly those items. Even for a million items that stays below 100 kB in two round trips, when only a few items differ.
+
+Because step 3 compares what is actually there, nothing has to be remembered about deleted items.
+
+**Epochs.** If a store starts a new sequence, versions mean something else. The server tells clients its epoch; a client that knows another one keeps its items for display, but has all of them confirmed again.
+
+**Optimistic writes.** A client keeps the server's state and its own pending writes apart and shows the combination. A confirmation or rejection only removes the pending write - there is nothing to merge or to undo.
+
+## Current limitations
+
+- **No sorting or limits in queries.** Sort and slice on the client.
+- **No partial updates.** `update` replaces the whole item.
+- **Items stay in memory** for the lifetime of a client, also after their queries have ended. Persisted data is cleaned up on load (`retention`).
+- **Each query filters all local items** when something changes. Fine for thousands of items, not tuned for hundreds of thousands.
+- **The server checks every subscription for every change.** Equal queries of different connections are only evaluated once, but there is no index of subscriptions yet.
+- **Resend protection is per node and in memory.** After a node restart or a switch to another node, a write that is sent again is applied again. That is harmless with `lastWriteWins`.
+- **Dot notation does not lead through arrays.** Use `$elemMatch`.
+- **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.
+- **No consistency across collections.** Each collection is synchronized on its own.

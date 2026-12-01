@@ -55,6 +55,10 @@
       "import": "./dist/collection/index.js",
       "require": "./dist/collection/index.cjs"
     },
+    "./collection/mongodb": {
+      "import": "./dist/collection/mongodb.js",
+      "require": "./dist/collection/mongodb.cjs"
+    },
     "./collection/react": {
       "import": "./dist/collection/react.js",
       "require": "./dist/collection/react.cjs"
@@ -125,6 +129,8 @@
     "@vitest/coverage-v8": "catalog:",
     "@vitest/ui": "catalog:",
     "happy-dom": "21.0.4",
+    "mongodb": "^7.9.1",
+    "mongodb-memory-server": "^11.4.0",
     "mutative": "^2.0.2",
     "nx": "^24.1.0",
     "publint": "0.3.25",
@@ -141,6 +147,7 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
+    "mongodb": ">=6.0.0",
     "mutative": ">=1.0.3",
     "react": ">=18.0.0",
     "zod": ">=4.0.0"
@@ -153,6 +160,9 @@
       "optional": true
     },
     "zod": {
+      "optional": true
+    },
+    "mongodb": {
       "optional": true
     }
   },
