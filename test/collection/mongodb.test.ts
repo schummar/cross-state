@@ -594,6 +594,27 @@ describe('changes made directly in MongoDB', () => {
   });
 });
 
+describe('without pre-images', () => {
+  test('clients still lose items that have left their query', async () => {
+    const { db, createServer, createPeer } = await setup();
+    const server = createServer();
+    const other = createServer();
+    const peer = createPeer(server, alice, false);
+    const mine = peer.client.getQuery({ userId: '1' });
+    cleanup.push(mine.subscribe(() => undefined));
+    await vi.waitFor(() => expect(mine.get().status).toBe('synced'));
+
+    await client
+      .db(db)
+      .command({ collMod: 'email', changeStreamPreAndPostImages: { enabled: false } });
+
+    // Changed through another server, which this one only learns about from the change stream
+    await other.put(createEmail(1, { userId: '2' }));
+
+    await vi.waitFor(() => expect(ids(mine.get().items)).toEqual(['3']), { timeout: 5000 });
+  });
+});
+
 describe('convergence with MongoDB', () => {
   /** Random writes by clients, servers and directly in MongoDB, with random connection losses - on two servers. */
   test.each(['mongo-1', 'mongo-2', 'mongo-3'])(

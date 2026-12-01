@@ -455,6 +455,11 @@ export class MongoStore<
           old: old ? this.toRecord(old) : null,
           new: this.toRecord(document),
         });
+
+        if (!old && event.operationType !== 'insert') {
+          // Without the previous state, nobody can tell which queries the document has left. So clients have to find out themselves.
+          this.emit('reset');
+        }
         break;
       }
 
