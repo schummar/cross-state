@@ -11,7 +11,6 @@ import {
   type DigestEntry,
 } from '@collection/digest';
 import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
-import MatchCache from '@collection/matchCache';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -84,8 +83,14 @@ interface QueryState<TCollection extends Collection> {
 interface ConnectionState<TCollection extends Collection> {
   queries: Map<string, QueryState<TCollection>>;
   q: Queue;
-  /** There have been changes since the connection has last heard from us */
-  behind: boolean;
+  /** Up to which change the connection has been told that it is up to date */
+  sentSeq: number;
+}
+
+/** All connections that are subscribed to the same effective query. */
+interface Subscription<TCollection extends Collection> {
+  query: GetParam<TCollection, 'query'>;
+  connections: Map<ServerConnection<GetParam<TCollection, 'user'>>, number>;
 }
 
 interface BackplaneMessage<TCollection extends Collection> {
@@ -115,6 +120,8 @@ export class ServerCollection<TCollection extends Collection> {
   protected mutations: Map<string, number> = new Map();
   protected cancelBackplane?: () => void;
   protected cancelWatch?: () => void;
+  /** Index for forwarding changes: effective query -> connections */
+  protected subscriptions: Map<string, Subscription<TCollection>> = new Map();
   protected watermarkTimer?: ReturnType<typeof setTimeout>;
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
@@ -174,7 +181,7 @@ export class ServerCollection<TCollection extends Collection> {
     const state: ConnectionState<TCollection> = {
       queries: new Map(),
       q: queue(),
-      behind: false,
+      sentSeq: this.log.end,
     };
     this.connections.set(connection, state);
 
@@ -191,16 +198,19 @@ export class ServerCollection<TCollection extends Collection> {
         return;
       }
 
-      for (const queryState of state.queries.values()) {
-        queryState.ac.abort();
-      }
-
-      state.queries.clear();
+      this.removeQueries(connection, state);
       state.q.clear();
       this.connections.delete(connection);
       cancelMessage();
       cancelClose();
+      cancelUser();
     };
+
+    // The rights of the user might have changed. Start over, so nothing is forwarded according to the old ones.
+    const cancelUser = connection.onUserChange(() => {
+      this.removeQueries(connection, state);
+      this.send(connection, [['resync']]);
+    });
 
     const cancelClose = connection.onClose(cancel);
 
@@ -249,10 +259,8 @@ export class ServerCollection<TCollection extends Collection> {
     clearTimeout(this.watermarkTimer);
     clearTimeout(this.gapTimer);
 
-    for (const state of this.connections.values()) {
-      for (const queryState of state.queries.values()) {
-        queryState.ac.abort();
-      }
+    for (const [connection, state] of this.connections) {
+      this.removeQueries(connection, state);
     }
 
     this.connections.clear();
@@ -284,8 +292,7 @@ export class ServerCollection<TCollection extends Collection> {
 
       case 'disable': {
         const [, key] = message;
-        state.queries.get(key)?.ac.abort();
-        state.queries.delete(key);
+        this.removeQuery(connection, state, key);
         break;
       }
 
@@ -332,8 +339,7 @@ export class ServerCollection<TCollection extends Collection> {
   ): Promise<void> {
     const { collection } = this.options;
 
-    state.queries.get(key)?.ac.abort();
-    state.queries.delete(key);
+    this.removeQuery(connection, state, key);
 
     let query: GetParam<TCollection, 'query'>;
 
@@ -383,6 +389,13 @@ export class ServerCollection<TCollection extends Collection> {
 
     // From now on, changes that match the query are forwarded
     state.queries.set(key, queryState);
+
+    const subscription = this.subscriptions.get(queryState.hash) ?? {
+      query,
+      connections: new Map(),
+    };
+    subscription.connections.set(connection, (subscription.connections.get(connection) ?? 0) + 1);
+    this.subscriptions.set(queryState.hash, subscription);
 
     void this.syncQuery(connection, state, queryState, cursor, verify).catch((error) => {
       if (!queryState.ac.signal.aborted) {
@@ -633,17 +646,49 @@ export class ServerCollection<TCollection extends Collection> {
     return entries;
   }
 
+  protected removeQuery(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    key: string,
+  ): void {
+    const queryState = state.queries.get(key);
+
+    if (!queryState) {
+      return;
+    }
+
+    queryState.ac.abort();
+    state.queries.delete(key);
+
+    const subscription = this.subscriptions.get(queryState.hash);
+    const count = subscription?.connections.get(connection) ?? 0;
+
+    if (count > 1) {
+      subscription?.connections.set(connection, count - 1);
+    } else {
+      subscription?.connections.delete(connection);
+
+      if (subscription?.connections.size === 0) {
+        this.subscriptions.delete(queryState.hash);
+      }
+    }
+  }
+
+  protected removeQueries(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+  ): void {
+    for (const key of Array.from(state.queries.keys())) {
+      this.removeQuery(connection, state, key);
+    }
+  }
+
   protected matchesAny(
     state: ConnectionState<TCollection>,
     item: GetParam<TCollection, 'item'>,
-    matchCache?: MatchCache<TCollection>,
   ): boolean {
     for (const queryState of state.queries.values()) {
-      if (
-        matchCache
-          ? matchCache.matches(item, queryState.hash, queryState.query)
-          : matchesUntyped(item, queryState.query)
-      ) {
+      if (matchesUntyped(item, queryState.query)) {
         return true;
       }
     }
@@ -856,36 +901,52 @@ export class ServerCollection<TCollection extends Collection> {
     }
   }
 
+  /**
+   * Forward a change to all connections it concerns.
+   * Each distinct query is only evaluated once, no matter how many connections are subscribed to it.
+   */
   protected fanOut(change: Change<GetParam<TCollection, 'item'>>): void {
-    const oldMatchCache = new MatchCache<TCollection>();
-    const newMatchCache = new MatchCache<TCollection>();
-    let someBehind = false;
+    type Connection = ServerConnection<GetParam<TCollection, 'user'>>;
+    const update = new Set<Connection>();
+    const remove = new Set<Connection>();
 
-    for (const [connection, state] of this.connections) {
-      if (state.queries.size === 0) {
-        continue;
-      }
-
-      if (change.new && this.matchesAny(state, change.new.item, newMatchCache)) {
-        state.behind = false;
-        this.send(connection, [
-          ['update', change.new.item, change.new.v],
-          ['seq', change.seq],
-        ]);
-      } else if (change.old && this.matchesAny(state, change.old.item, oldMatchCache)) {
-        state.behind = false;
-        this.send(connection, [
-          ['remove', change.id, change.seq],
-          ['seq', change.seq],
-        ]);
-      } else {
-        state.behind = true;
-        someBehind = true;
+    for (const { query, connections } of this.subscriptions.values()) {
+      if (change.new && matchesUntyped(change.new.item, query)) {
+        for (const connection of connections.keys()) {
+          update.add(connection);
+        }
+      } else if (change.old && matchesUntyped(change.old.item, query)) {
+        for (const connection of connections.keys()) {
+          remove.add(connection);
+        }
       }
     }
 
-    if (someBehind) {
-      this.scheduleWatermark();
+    for (const connection of update) {
+      this.sendChange(connection, ['update', change.new!.item, change.new!.v], change.seq);
+    }
+
+    for (const connection of remove) {
+      // The item might have left one query of the connection, but still be part of another one
+      if (!update.has(connection)) {
+        this.sendChange(connection, ['remove', change.id, change.seq], change.seq);
+      }
+    }
+
+    // Everyone else learns later that they are still up to date
+    this.scheduleWatermark();
+  }
+
+  protected sendChange(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    message: CollectionDownMessage,
+    seq: number,
+  ): void {
+    const state = this.connections.get(connection);
+
+    if (state) {
+      state.sentSeq = seq;
+      this.send(connection, [message, ['seq', seq]]);
     }
   }
 
@@ -898,11 +959,12 @@ export class ServerCollection<TCollection extends Collection> {
 
     this.watermarkTimer = setTimeout(() => {
       this.watermarkTimer = undefined;
+      const seq = this.log.end;
 
       for (const [connection, state] of this.connections) {
-        if (state.behind) {
-          state.behind = false;
-          this.send(connection, [['seq', this.log.end]]);
+        if (state.queries.size > 0 && state.sentSeq < seq) {
+          state.sentSeq = seq;
+          this.send(connection, [['seq', seq]]);
         }
       }
     }, interval);

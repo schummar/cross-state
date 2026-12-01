@@ -627,6 +627,167 @@ describe('authorization', () => {
   });
 });
 
+describe('many connections', () => {
+  test('a query that many connections share is only evaluated once per change', async () => {
+    const { createPeer, server } = setup();
+    const peers = Array.from({ length: 50 }, () => createPeer());
+
+    for (const [index, peer] of peers.entries()) {
+      const query = peer.client.getQuery(index % 2 ? { userId: '1' } : { userId: '2' });
+      query.subscribe(() => undefined);
+    }
+    await settle();
+
+    // Count how often the field that the queries look at is read
+    let evaluations = 0;
+    const item = createEmail(9);
+    Object.defineProperty(item, 'userId', {
+      enumerable: true,
+      get() {
+        evaluations++;
+        return '1';
+      },
+    });
+
+    for (const peer of peers) {
+      peer.clear();
+    }
+    await server.put(item);
+
+    // 2 distinct queries - not 50 subscriptions. (Checked before the clients receive the item and look at it themselves.)
+    expect(evaluations).toBe(2);
+    await settle();
+    expect(peers.filter((peer) => peer.receivedOps('update').length === 1)).toHaveLength(25);
+    expect(peers.filter((peer) => peer.receivedOps().length === 0)).toHaveLength(25);
+  });
+
+  test('subscriptions are cleaned up when queries or connections end', async () => {
+    const { createPeer, server } = setup();
+    const subscriptions = (server as any).subscriptions as Map<string, unknown>;
+    const a = createPeer();
+    const b = createPeer();
+
+    const cancelA = a.client.getQuery({ userId: '1' }).subscribe(() => undefined);
+    const cancelA2 = a.client.getQuery({}).subscribe(() => undefined);
+    b.client.getQuery({ userId: '1' }).subscribe(() => undefined);
+    await settle();
+    expect(subscriptions.size).toBe(2);
+
+    cancelA();
+    await settle();
+    expect(subscriptions.size).toBe(2);
+
+    cancelA2();
+    await settle();
+    expect(subscriptions.size).toBe(1);
+
+    b.link.disconnect();
+    expect(subscriptions.size).toBe(0);
+  });
+});
+
+describe('changing rights', () => {
+  function setupPrivate() {
+    const store = new InMemoryStore({
+      collection: privateEmailCollection,
+      initialData: exampleEmails,
+    });
+    const server = new ServerCollection({ collection: privateEmailCollection, store });
+    const link = new DirectConnection<User>({
+      user: alice,
+      accept: (connection) => server.connect(connection),
+    });
+    const client = createClientCollection({
+      collection: privateEmailCollection,
+      connection: link.client,
+    });
+    const query = client.getQuery({});
+    const received = vi.spyOn(link.client, 'receive');
+
+    return { store, server, link, client, query, received };
+  }
+
+  const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
+
+  test('when the user of a connection changes, the client gets what it may see now and loses the rest', async () => {
+    const { link, query } = setupPrivate();
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    expect(ids(query.get().items)).toEqual(['1', '3']);
+
+    link.server.setUser(bob);
+    await settle();
+    expect(ids(query.get().items)).toEqual(['2']);
+    expect(query.get().status).toBe('synced');
+
+    link.server.setUser(admin);
+    await settle();
+    expect(ids(query.get().items)).toEqual(['1', '2', '3']);
+  });
+
+  test('new rights apply to live changes immediately, whatever the client does', async () => {
+    const { link, server, query, received } = setupPrivate();
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    // A client that ignores the request to start over
+    const send = link.client.send.bind(link.client);
+    link.client.send = () => undefined;
+    received.mockClear();
+
+    link.server.setUser(bob);
+    await server.put(createEmail(1, { subject: 'Not for Bob' }));
+    await server.put(createEmail(2, { subject: 'For Bob, but he did not ask again' }));
+    await settle();
+
+    expect(received.mock.calls.flatMap(([, messages]) => messages)).toEqual([['resync']]);
+    link.client.send = send;
+  });
+
+  test('a user who loses all rights is told so', async () => {
+    const collection = createCollection({
+      domain: 'email',
+      schema: Email,
+      id: 'id',
+      authorizeRead: (user: User) => !!user.isAdmin,
+    });
+    const server = new ServerCollection({
+      collection,
+      store: new InMemoryStore({ collection, initialData: exampleEmails }),
+    });
+    const link = new DirectConnection<User>({
+      user: admin,
+      accept: (connection) => server.connect(connection),
+    });
+    const client = createClientCollection({ collection, connection: link.client });
+    const query = client.getQuery({});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    expect(query.get().items).toHaveLength(3);
+
+    link.server.setUser(alice);
+    await settle();
+
+    expect(query.get().error).toBe('Forbidden');
+    error.mockRestore();
+  });
+
+  test('a connection can be closed from the outside', async () => {
+    const { link, server, query, received } = setupPrivate();
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    received.mockClear();
+
+    link.server.close();
+    await server.put(createEmail(1, { subject: 'Updated' }));
+    await settle();
+
+    expect(link.server.isClosed).toBe(true);
+    expect(received).not.toHaveBeenCalled();
+  });
+});
+
 describe('hub', () => {
   test('multiple collections share a connection', async () => {
     const emailServer = new ServerCollection({

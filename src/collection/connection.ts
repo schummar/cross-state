@@ -82,6 +82,30 @@ export abstract class ServerConnection<TUser = unknown> extends Connection<
   user?: TUser;
   protected closed = false;
   protected closeListeners: Set<() => void> = new Set();
+  protected userListeners: Set<() => void> = new Set();
+
+  /** End the session. The client may connect again - as a new connection. */
+  abstract close(): void;
+
+  /**
+   * Call this when the user or their rights have changed - e.g. after a role was granted or revoked.
+   * All collections apply their rules again: The client loses what it may not see anymore and gets what it may see now.
+   */
+  setUser(user: TUser | undefined): void {
+    this.user = user;
+
+    for (const listener of Array.from(this.userListeners)) {
+      listener();
+    }
+  }
+
+  onUserChange(listener: () => void): DisposableCancel {
+    this.userListeners.add(listener);
+
+    return disposable(() => {
+      this.userListeners.delete(listener);
+    });
+  }
 
   get isClosed(): boolean {
     return this.closed;
