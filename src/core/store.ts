@@ -185,7 +185,8 @@ export class Store<T> {
    */
   protected recalculate(): CalculatedValue<T> {
     const previous = this.calculatedValue;
-    if (previous?.hasConnection && this.calculationActive) {
+
+    if (previous?.mayHaveConnection && this.calculationActive) {
       (this.replacedCalculations ??= new Set()).add(previous);
     }
 
@@ -203,6 +204,12 @@ export class Store<T> {
             cancel();
             this.dependencySubscriptions.delete(dependency);
           }
+        }
+      },
+      settled: (calculation) => {
+        // A replaced calculation only needs tearing down if it ended up with a connection.
+        if (!calculation.mayHaveConnection) {
+          this.replacedCalculations?.delete(calculation);
         }
       },
       setStable: (calculation, stable) => {

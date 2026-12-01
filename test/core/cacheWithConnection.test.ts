@@ -303,3 +303,41 @@ describe('cache forced update bookkeeping', () => {
     expect((cache() as any).replacedCalculations?.size ?? 0).toBe(0);
   });
 });
+
+describe('cache forced update before connect', () => {
+  test('closes a connection opened late by a replaced calculation', async () => {
+    let open = 0;
+    const gates: (() => void)[] = [];
+
+    const cache = createCache<number>(() => async ({ connect }) => {
+      await new Promise<void>((resolve) => gates.push(resolve));
+      await connect(({ updateValue, updateIsConnected }) => {
+        open++;
+        updateIsConnected(true);
+        updateValue(open);
+        return () => {
+          open--;
+        };
+      });
+      return 0;
+    });
+
+    const cancel = cache().subscribe(() => undefined);
+    await flushPromises();
+    expect(gates).toHaveLength(1);
+
+    // Replace the first calculation before it reaches `connect()`.
+    void cache().get({ update: 'force', backgroundUpdate: true });
+    await flushPromises();
+    expect(gates).toHaveLength(2);
+
+    for (const gate of gates) gate();
+    await flushPromises();
+    expect(open).toBe(2);
+
+    cancel();
+    vi.advanceTimersByTime(10);
+    await flushPromises();
+    expect(open).toBe(0);
+  });
+});

@@ -49,6 +49,8 @@ export interface CalculationHost {
   watch(dependency: StoreLike<any>): void;
   /** Drop subscriptions to dependencies not in `dependencies`, if `calculatedValue` is still current. */
   prune(calculatedValue: CalculatedValue<any>, dependencies: ReadonlySet<StoreLike<any>>): void;
+  /** Called once the getter's promise settled. */
+  settled(calculatedValue: CalculatedValue<any>): void;
   /** Update the store's stability flag (see {@link STABLE}), if `calculatedValue` is still current. */
   setStable(calculatedValue: CalculatedValue<any>, stable: boolean): void;
 }
@@ -64,8 +66,8 @@ export interface CalculatedValue<T> {
   hasDependency?(dependency: StoreLike<any>): boolean;
   /** Unwatch dependencies that are no longer used. Call once the calculated value is current. */
   pruneDependencies?(): void;
-  /** Whether a connection was opened and is still open. */
-  readonly hasConnection?: boolean;
+  /** Whether a connection is open, or could still be opened because the getter has not settled yet. */
+  readonly mayHaveConnection?: boolean;
   /** Whether the value only becomes outdated together with a store notifying. */
   readonly isStable: boolean;
 }
@@ -96,6 +98,7 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
   let validatedAt = globalVersion;
   let hasVolatileDependency = false;
   let isRunning = true;
+  let isSettled = false;
   let isActive = false;
   let isStopped = false;
 
@@ -355,8 +358,8 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
     get isStable() {
       return !alwaysStale && !hasVolatileDependency;
     },
-    get hasConnection() {
-      return !!connection?.active;
+    get mayHaveConnection() {
+      return !!connection?.active || !isSettled;
     },
   };
 
@@ -398,7 +401,14 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
   whenRun?.resolve();
 
   if (isPromise(value)) {
-    value.then(prune, prune);
+    const settle = () => {
+      isSettled = true;
+      prune();
+      host.settled(result);
+    };
+    value.then(settle, settle);
+  } else {
+    isSettled = true;
   }
 
   return result;
