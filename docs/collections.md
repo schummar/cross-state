@@ -351,7 +351,30 @@ createClientCollection({
 - After the reload, the client only fetches **what has changed**.
 - Writes that were made offline in an earlier session are sent first.
 
-`storage` is anything with `getItem`, `setItem`, `removeItem` and a way to list keys (`keys()`, `length`/`key()` or `listItems()`); methods may be async. `localStorage` works as it is; for larger amounts of data use an IndexedDB wrapper.
+`storage` is anything with `getItem`, `setItem`, `removeItem` and a way to list keys (`keys()`, `length`/`key()` or `listItems()`); methods may be async. `localStorage` works as it is.
+
+### IndexedDB
+
+For more than a few hundred items, use the IndexedDB storage instead:
+
+```ts
+import { createClientCollection, createIndexedDBStorage } from 'cross-state/collection';
+
+createClientCollection({
+  collection: todos,
+  connection,
+  storage: createIndexedDBStorage(),
+  storageKey: `todos:${user.id}:`,
+});
+```
+
+- `localStorage` is limited to about 5 MB and blocks the page while it reads and writes. IndexedDB has neither problem.
+- Everything is loaded in one transaction, and changes that arrive together - like the first sync of a big query - are written in one transaction.
+- All collections can share one storage. Their `storageKey` keeps them apart.
+
+`createIndexedDBStorage({ name, storeName })` takes the name of the database (default `'cross-state'`) and of the object store in it (default `'collection'`).
+
+A custom storage can get the same batching by offering `setItems(entries)`, where each entry is a key with its new value, or `null` to remove it.
 
 | Option       | Default                            | Meaning                                                    |
 | ------------ | ---------------------------------- | ---------------------------------------------------------- |

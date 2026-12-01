@@ -27,3 +27,4 @@ export * from '@collection/store';
 export * from '@collection/websocketClientConnection';
 export * from '@collection/websocketServerConnection';
 export type { StandardSchemaV1 } from '@collection/standardSchema';
+export * from '@collection/indexedDBStorage';

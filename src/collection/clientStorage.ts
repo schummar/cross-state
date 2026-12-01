@@ -44,17 +44,36 @@ export interface StoredState {
   isCorrupt: boolean;
 }
 
-/** Persists the client's state in a key value storage: One entry per item and pending mutation, so writes stay small. */
+export type StorageEntry = [key: string, value: string | null];
+
+/** What a client collection can persist to. Storages that can write many entries at once should offer `setItems`. */
+export type ClientStorageBackend = PersistStorage & {
+  /** Optional: Write (value) and remove (null) any number of entries at once - ideally in a single transaction. */
+  setItems?(entries: StorageEntry[]): void | Promise<unknown>;
+};
+
+/**
+ * Persists the client's state in a key value storage: One entry per item and pending mutation, so writes stay small.
+ * Writes that are made in a row are collected and written together.
+ */
 export class ClientStorage {
   protected storage: PersistStorageWithListItems;
+  protected setItems?: (entries: StorageEntry[]) => void | Promise<unknown>;
   protected q: Queue = queue();
-  protected metaScheduled = false;
+  /** Collected writes by key. Later writes to the same key replace earlier ones. */
+  protected pending: Map<string, string | null> = new Map();
+  protected getMeta?: () => StoredMeta;
+  protected flushScheduled = false;
 
   constructor(
-    storage: PersistStorage,
+    storage: ClientStorageBackend,
     protected prefix: string,
   ) {
     this.storage = normalizeStorage(storage);
+
+    if (typeof storage.setItems === 'function') {
+      this.setItems = storage.setItems.bind(storage);
+    }
   }
 
   load(): MaybePromise<StoredState> {
@@ -97,18 +116,69 @@ export class ClientStorage {
     return isPromise(entries) ? entries.then(parse) : parse(entries);
   }
 
-  protected write(key: string, value: unknown): void {
-    void this.q(async () => {
+  protected schedule(): void {
+    if (this.flushScheduled) {
+      return;
+    }
+
+    this.flushScheduled = true;
+    void this.q(() => this.flush());
+  }
+
+  protected async flush(): Promise<void> {
+    // Everything that is written right after the first write joins in
+    await Promise.resolve();
+    this.flushScheduled = false;
+
+    const entries: StorageEntry[] = Array.from(this.pending);
+    this.pending.clear();
+
+    if (this.getMeta) {
+      const { getMeta } = this;
+      this.getMeta = undefined;
+
       try {
-        if (value === undefined) {
-          await this.storage.removeItem(this.prefix + key);
+        // Last, so positions never get ahead of the items they vouch for
+        entries.push([`${this.prefix}meta`, toExtendedJsonString(getMeta())]);
+      } catch (error) {
+        console.error(`Failed to write "${this.prefix}meta" to storage:`, error);
+      }
+    }
+
+    if (this.setItems) {
+      try {
+        await this.setItems(entries);
+      } catch (error) {
+        console.error(`Failed to write ${entries.length} entries to storage:`, error);
+      }
+
+      return;
+    }
+
+    for (const [key, value] of entries) {
+      try {
+        if (value === null) {
+          await this.storage.removeItem(key);
         } else {
-          await this.storage.setItem(this.prefix + key, toExtendedJsonString(value));
+          await this.storage.setItem(key, value);
         }
       } catch (error) {
-        console.error(`Failed to write "${this.prefix + key}" to storage:`, error);
+        console.error(`Failed to write "${key}" to storage:`, error);
       }
-    });
+    }
+  }
+
+  protected write(key: string, value: unknown): void {
+    try {
+      // Re-insert, so the order of writes is kept
+      this.pending.delete(this.prefix + key);
+      this.pending.set(this.prefix + key, value === undefined ? null : toExtendedJsonString(value));
+    } catch (error) {
+      console.error(`Failed to write "${this.prefix + key}" to storage:`, error);
+      return;
+    }
+
+    this.schedule();
   }
 
   setItem(key: string, item: StoredItem | undefined): void {
@@ -121,21 +191,8 @@ export class ClientStorage {
 
   /** Meta data changes frequently, so writes are coalesced: The latest state is read right before it is written. */
   setMeta(getMeta: () => StoredMeta): void {
-    if (this.metaScheduled) {
-      return;
-    }
-
-    this.metaScheduled = true;
-
-    void this.q(async () => {
-      this.metaScheduled = false;
-
-      try {
-        await this.storage.setItem(`${this.prefix}meta`, toExtendedJsonString(getMeta()));
-      } catch (error) {
-        console.error(`Failed to write "${this.prefix}meta" to storage:`, error);
-      }
-    });
+    this.getMeta = getMeta;
+    this.schedule();
   }
 
   /** Resolves when all pending writes have been executed. */

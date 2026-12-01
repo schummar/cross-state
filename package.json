@@ -128,6 +128,7 @@
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
     "@vitest/coverage-v8": "catalog:",
     "@vitest/ui": "catalog:",
+    "fake-indexeddb": "^6.2.8",
     "happy-dom": "21.0.4",
     "mongodb": "^7.9.1",
     "mongodb-memory-server": "^11.4.0",
