@@ -61,25 +61,14 @@ function isOperators(value: unknown): value is Record<string, unknown> {
   return keys.length > 0 && keys.every((key) => key.startsWith('$'));
 }
 
-/** Dates are often turned into strings or numbers on their way. So whenever a date is involved, both sides are compared as dates. */
-function toTime(value: unknown): number | undefined {
-  if (value instanceof Date || typeof value === 'string' || typeof value === 'number') {
-    const time = value instanceof Date ? value.getTime() : new Date(value).getTime();
-    return Number.isNaN(time) ? undefined : time;
-  }
-
-  return undefined;
-}
-
 function equals(a: unknown, b: unknown): boolean {
   if (a === null || a === undefined || b === null || b === undefined) {
     // Like in MongoDB, null also stands for "not there"
     return (a ?? null) === (b ?? null);
   }
 
-  if (a instanceof Date || b instanceof Date) {
-    const timeA = toTime(a);
-    return timeA !== undefined && timeA === toTime(b);
+  if (a instanceof Date && b instanceof Date) {
+    return a.getTime() === b.getTime();
   }
 
   if (typeof a === 'object' && typeof b === 'object') {
@@ -89,12 +78,10 @@ function equals(a: unknown, b: unknown): boolean {
   return a === b;
 }
 
-/** @returns negative, zero or positive - or undefined if the values can not be compared */
+/** @returns negative, zero or positive - or undefined if the values can not be compared, because they are of different types */
 function compare(a: unknown, b: unknown): number | undefined {
-  if (a instanceof Date || b instanceof Date) {
-    const timeA = toTime(a);
-    const timeB = toTime(b);
-    return timeA === undefined || timeB === undefined ? undefined : timeA - timeB;
+  if (a instanceof Date && b instanceof Date) {
+    return a.getTime() - b.getTime();
   }
 
   if (

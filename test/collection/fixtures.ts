@@ -10,6 +10,7 @@ import {
   ServerCollectionHub,
   type ServerCollectionOptions,
 } from '@collection/server';
+import { filterSchema } from '@collection/zod';
 import { vi, type Mock } from 'vite-plus/test';
 import { z } from 'zod';
 
@@ -33,6 +34,7 @@ export const User = z.object({
 export const emailCollection = createCollection({
   domain: 'email',
   schema: Email,
+  filter: filterSchema(Email),
   id: 'id',
   authorizeWrite: false,
 });
@@ -41,6 +43,7 @@ export const emailCollection = createCollection({
 export const privateEmailCollection = createCollection({
   domain: 'privateEmail',
   schema: Email,
+  filter: filterSchema(Email),
   id: 'id',
   auth(user: User) {
     return user.isAdmin ? true : { userId: user.id };

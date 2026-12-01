@@ -18,6 +18,12 @@ export interface Collection<
   domain: TDomain;
   /** Validates items - on the server before they are stored, on the client before they are used. */
   schema: StandardSchemaV1<any, TItem>;
+  /**
+   * Validates the filters that clients send, before the server uses them. See `filterSchema` in `cross-state/collection/zod`.
+   * Without it, filters are only checked for their structure: Any field can be queried and values have to arrive in the right type,
+   * which requires a transport that preserves types like Date.
+   */
+  filter?: StandardSchemaV1<any, Filter<TItem>>;
   /** Name of the field that identifies an item */
   id: TId;
   /**

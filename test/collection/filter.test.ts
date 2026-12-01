@@ -100,15 +100,12 @@ describe('matchesFilter', () => {
     expect(matches({ modifiedOn: { $in: [new Date('2026-01-10')] } })).toBe(true);
   });
 
-  test('dates that were turned into strings or numbers on their way still work', () => {
+  test('dates are only comparable with dates', () => {
     const iso = new Date('2026-01-10').toISOString() as any;
 
-    expect(matches({ modifiedOn: iso })).toBe(true);
-    expect(matches({ modifiedOn: { $lt: '2026-01-11T00:00:00.000Z' as any } })).toBe(true);
-    expect(matches({ modifiedOn: { $gt: '2026-01-11T00:00:00.000Z' as any } })).toBe(false);
-    expect(matches({ modifiedOn: { $gte: new Date('2026-01-10').getTime() as any } })).toBe(true);
-    expect(matches({ modifiedOn: { $gt: 'not a date' as any } })).toBe(false);
-    expect(matches({ modifiedOn: 'not a date' as any })).toBe(false);
+    expect(matches({ modifiedOn: iso })).toBe(false);
+    expect(matches({ modifiedOn: { $lt: '2026-01-11T00:00:00.000Z' as any } })).toBe(false);
+    expect(matches({ modifiedOn: { $gte: new Date('2026-01-10').getTime() as any } })).toBe(false);
   });
 
   test('null and missing values', () => {

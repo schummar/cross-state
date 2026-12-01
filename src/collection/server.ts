@@ -325,6 +325,19 @@ export class ServerCollection<TCollection extends Collection> {
     let query: GetParam<TCollection, 'query'>;
 
     try {
+      if (collection.filter) {
+        let result = collection.filter['~standard'].validate(rawQuery);
+        if (isPromise(result)) {
+          result = await result;
+        }
+
+        if (result.issues) {
+          throw new Error(result.issues.map((issue) => issue.message).join(', '));
+        }
+
+        rawQuery = result.value;
+      }
+
       query = validateFilter(rawQuery);
     } catch (error) {
       this.send(connection, [['error', key, `Invalid query: ${errorMessage(error)}`]]);

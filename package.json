@@ -59,6 +59,10 @@
       "import": "./dist/collection/react.js",
       "require": "./dist/collection/react.cjs"
     },
+    "./collection/zod": {
+      "import": "./dist/collection/zod.js",
+      "require": "./dist/collection/zod.cjs"
+    },
     "./mutative": {
       "import": "./dist/mutative/index.js",
       "require": "./dist/mutative/index.cjs"
@@ -138,13 +142,17 @@
   },
   "peerDependencies": {
     "mutative": ">=1.0.3",
-    "react": ">=18.0.0"
+    "react": ">=18.0.0",
+    "zod": ">=4.0.0"
   },
   "peerDependenciesMeta": {
     "mutative": {
       "optional": true
     },
     "react": {
+      "optional": true
+    },
+    "zod": {
       "optional": true
     }
   },
