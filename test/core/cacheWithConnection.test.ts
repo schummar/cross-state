@@ -288,3 +288,18 @@ describe('cache with connection, forced update', () => {
     expect(open).toBe(0);
   });
 });
+
+describe('cache forced update bookkeeping', () => {
+  test('does not keep replaced calculations without a connection', async () => {
+    const cache = createCache(async () => 1);
+    cache().subscribe(() => undefined);
+    await flushPromises();
+
+    for (let index = 0; index < 20; index++) {
+      void cache().get({ update: 'force' });
+    }
+    await flushPromises();
+
+    expect((cache() as any).replacedCalculations?.size ?? 0).toBe(0);
+  });
+});

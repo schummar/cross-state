@@ -256,3 +256,19 @@ describe('computed store bookkeeping', () => {
     expect((computed as any).replacedCalculations?.size ?? 0).toBe(0);
   });
 });
+
+describe('computed store volatile dependencies picked up late', () => {
+  test('notices an async dependency that becomes volatile after an await', async () => {
+    let external = 1;
+    const volatile = createStore(() => external, { cacheValue: false });
+    const asyncStore = createStore<Promise<number>>(async ({ use }) => {
+      await Promise.resolve();
+      return use(volatile);
+    });
+    const computed = createStore<Promise<number>>(({ use }) => use(asyncStore));
+
+    await expect(computed.get()).resolves.toBe(1);
+    external = 2;
+    await expect(computed.get()).resolves.toBe(2);
+  });
+});

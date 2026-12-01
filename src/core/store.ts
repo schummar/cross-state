@@ -18,6 +18,7 @@ import {
   staticValue,
   type CalculatedValue,
   type CalculationHost,
+  isStable,
   setStable,
 } from '@lib/calculatedValue';
 import { debounce } from '@lib/debounce';
@@ -184,7 +185,7 @@ export class Store<T> {
    */
   protected recalculate(): CalculatedValue<T> {
     const previous = this.calculatedValue;
-    if (previous?.deactivate && this.calculationActive) {
+    if (previous?.hasConnection && this.calculationActive) {
       (this.replacedCalculations ??= new Set()).add(previous);
     }
 
@@ -205,9 +206,16 @@ export class Store<T> {
         }
       },
       setStable: (calculation, stable) => {
-        if (this.calculatedValue === calculation) {
-          setStable(this, stable);
+        if (this.calculatedValue !== calculation) {
+          return;
         }
+
+        // Dependents may have validated against this store while it was stable. Make them check.
+        if (!stable && isStable(this)) {
+          bumpGlobalVersion();
+        }
+
+        setStable(this, stable);
       },
     };
 

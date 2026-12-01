@@ -64,6 +64,8 @@ export interface CalculatedValue<T> {
   hasDependency?(dependency: StoreLike<any>): boolean;
   /** Unwatch dependencies that are no longer used. Call once the calculated value is current. */
   pruneDependencies?(): void;
+  /** Whether a connection was opened and is still open. */
+  readonly hasConnection?: boolean;
   /** Whether the value only becomes outdated together with a store notifying. */
   readonly isStable: boolean;
 }
@@ -352,6 +354,9 @@ export function calculatedValue<T>(store: Store<T>, host: CalculationHost): Calc
     },
     get isStable() {
       return !alwaysStale && !hasVolatileDependency;
+    },
+    get hasConnection() {
+      return !!connection?.active;
     },
   };
 
