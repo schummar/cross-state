@@ -6,6 +6,10 @@ export type DebounceOptions =
   | {
       wait: Duration;
       maxWait?: Duration;
+      /**
+       * Only used by `store.subscribe`: whether the initial call for `runNow` is debounced as well.
+       * @default true
+       */
       waitOnRunNow?: boolean;
     };
 
