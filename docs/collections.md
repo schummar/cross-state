@@ -301,6 +301,16 @@ The user is whatever you pass to the connection: `new WebSocketServerConnection(
 
 **Writing.** The default is `'disallow-all'`: clients can not write at all. A function decides per write. It gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `'allow-all'` lets every client write everything.
 
+### When rights change
+
+Rules are applied when a query starts. If a user's rights change while they are connected - a role is granted, a membership revoked - tell the connection:
+
+```ts
+connection.setUser({ ...user, isAdmin: false });
+```
+
+All collections on that connection apply their rules again. The server stops forwarding according to the old rights at once, and the client revalidates its queries: it loses what it may not see anymore and gets what it may see now. To end a session altogether, call `connection.close()`.
+
 ### Filter validation
 
 The server never trusts a filter. By default it checks the structure: only the supported operators, nothing hidden in values. That is enough to keep clients from smuggling anything into a database query - but it lets them query every field that is stored, and values have to arrive in the right type.
