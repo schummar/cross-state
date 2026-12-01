@@ -272,3 +272,33 @@ describe('computed store volatile dependencies picked up late', () => {
     await expect(computed.get()).resolves.toBe(2);
   });
 });
+
+describe('computed store reentrant dependency changes', () => {
+  test('keeps a dependency added by a recalculation that runs while pruning', () => {
+    const useA = createStore(true);
+    const b = createStore(0);
+    // Deactivating `a` (when it is pruned) synchronously changes `b`.
+    const a = createStore(1, {
+      effect: () => () => b.set(1),
+    });
+    const x = createStore(100);
+
+    const computed = createStore<number>(({ use }) => {
+      if (use(useA)) {
+        return use(a) + use(b);
+      }
+
+      // Only reached in the nested recalculation triggered by `b` changing during the prune.
+      return use(b) > 0 ? use(x) : use(b);
+    });
+    const listener = vi.fn();
+    computed.subscribe(listener);
+
+    useA.set(false);
+    expect(computed.get()).toBe(100);
+    expect(x.isActive()).toBe(true);
+
+    x.set(200);
+    expect(listener).toHaveBeenLastCalledWith(200, 100);
+  });
+});

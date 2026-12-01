@@ -195,14 +195,23 @@ export class Store<T> {
       isActive: () => this.calculationActive,
       watch: (dependency) => this.watchDependency(dependency),
       prune: (calculation, dependencies) => {
-        if (this.calculatedValue !== calculation || !this.dependencySubscriptions) {
+        const subscriptions = this.dependencySubscriptions;
+
+        if (this.calculatedValue !== calculation || !subscriptions) {
           return;
         }
 
-        for (const [dependency, cancel] of this.dependencySubscriptions) {
-          if (!dependencies.has(dependency)) {
+        // Cancelling can synchronously change other dependencies and trigger a nested
+        // recalculation, which adds subscriptions and prunes for itself. So iterate a snapshot
+        // and stop once this calculation is no longer current.
+        for (const [dependency, cancel] of Array.from(subscriptions)) {
+          if (this.calculatedValue !== calculation) {
+            return;
+          }
+
+          if (!dependencies.has(dependency) && subscriptions.get(dependency) === cancel) {
+            subscriptions.delete(dependency);
             cancel();
-            this.dependencySubscriptions.delete(dependency);
           }
         }
       },
@@ -240,17 +249,23 @@ export class Store<T> {
       return;
     }
 
-    subscriptions.set(
-      dependency,
-      dependency.subscribe(
-        () => {
-          if (this.calculatedValue?.hasDependency?.(dependency)) {
-            this.invalidate();
-          }
-        },
-        { runNow: false },
-      ),
+    const cancel = dependency.subscribe(
+      () => {
+        if (this.calculatedValue?.hasDependency?.(dependency)) {
+          this.invalidate();
+        }
+      },
+      { runNow: false },
     );
+
+    // Subscribing activates the dependency, whose effects might have led to a nested call
+    // subscribing already. Keep that one instead of overwriting (and leaking) it.
+    if (subscriptions.has(dependency)) {
+      cancel();
+      return;
+    }
+
+    subscriptions.set(dependency, cancel);
   }
 
   protected unwatchDependencies(): void {
@@ -258,11 +273,14 @@ export class Store<T> {
       return;
     }
 
-    for (const cancel of this.dependencySubscriptions.values()) {
+    // Take the entries out first: cancelling might synchronously add new subscriptions, which
+    // must stay tracked.
+    const cancels = [...this.dependencySubscriptions.values()];
+    this.dependencySubscriptions.clear();
+
+    for (const cancel of cancels) {
       cancel();
     }
-
-    this.dependencySubscriptions.clear();
   }
 
   set(update: Update<T>): void;
