@@ -282,41 +282,76 @@ export class Store<T> {
     const options = args[0] instanceof Function ? args[1] : args[0];
 
     return new PromiseWithCancel<T>((resolve, reject, signal) => {
-      let stopped = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const externalSignal = options?.signal;
 
-      const cancel = this.subscribe(
-        (value) => {
-          if (stopped || !condition(value)) {
-            return;
-          }
-
-          resolve(value);
-          stopped = true;
-          if (timer) {
-            clearTimeout(timer);
-          }
-          setTimeout(() => cancel());
-        },
-        {
-          runNow: !!condition,
-        },
-      );
-
-      if (stopped) {
+      if (externalSignal?.aborted) {
+        reject(externalSignal.reason ?? new Error('cancelled'));
         return;
       }
 
-      signal.addEventListener('abort', cancel);
+      let isDone = false;
+      let unsubscribe: Cancel | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
 
-      options?.signal?.addEventListener('abort', () => {
-        cancel();
-        reject(options.signal?.reason ?? new Error('cancelled'));
+      const finish = (deferUnsubscribe = false) => {
+        isDone = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onCancel);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+
+        if (deferUnsubscribe) {
+          // Give code awaiting the result a chance to subscribe before the store might deactivate.
+          setTimeout(() => unsubscribe?.());
+        } else {
+          unsubscribe?.();
+        }
+      };
+
+      // Calling `cancel()` on the returned promise rejects it - just clean up here.
+      const onCancel = () => finish();
+
+      const onExternalAbort = () => {
+        finish();
+        reject(externalSignal?.reason ?? new Error('cancelled'));
+      };
+
+      unsubscribe = this.subscribe((value) => {
+        if (isDone) {
+          return;
+        }
+
+        let isMatch;
+        try {
+          isMatch = condition(value);
+        } catch (error) {
+          finish(true);
+          reject(error);
+          return;
+        }
+
+        if (isMatch) {
+          finish(true);
+          resolve(value);
+        }
       });
+
+      // The condition might already have been met while subscribing.
+      if (isDone) {
+        return;
+      }
+
+      // Or the signal got aborted while subscribing, e.g. by an effect of the store.
+      if (externalSignal?.aborted) {
+        onExternalAbort();
+        return;
+      }
+
+      signal.addEventListener('abort', onCancel);
+      externalSignal?.addEventListener('abort', onExternalAbort);
 
       if (options?.timeout !== undefined) {
         timer = setTimeout(() => {
-          cancel();
+          finish();
           reject(new Error('timeout'));
         }, calcDuration(options.timeout));
       }
