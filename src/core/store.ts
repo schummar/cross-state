@@ -239,7 +239,9 @@ export class Store<T> {
     this.calculatedValue = calculation;
     setStable(this, calculation.isStable);
     calculation.pruneDependencies?.();
-    return calculation;
+
+    // Pruning can synchronously trigger a nested recalculation that replaces this one.
+    return this.calculatedValue ?? calculation;
   }
 
   protected watchDependency(dependency: StoreLike<any>): void {

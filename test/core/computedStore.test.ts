@@ -302,3 +302,28 @@ describe('computed store reentrant dependency changes', () => {
     expect(listener).toHaveBeenLastCalledWith(200, 100);
   });
 });
+
+describe('computed store reentrant recalculation result', () => {
+  test('get() returns the value of a recalculation that replaced it while pruning', () => {
+    const useA = createStore(true);
+    const b = createStore(0);
+    const a = createStore(1, {
+      effect: () => () => b.set(1),
+    });
+    const x = createStore(100);
+
+    const computed = createStore<number>(({ use }) => {
+      if (use(useA)) {
+        return use(a) + use(b);
+      }
+
+      return use(b) > 0 ? use(x) : use(b);
+    });
+    const listener = vi.fn();
+    computed.subscribe(listener);
+
+    useA.set(false);
+    expect(listener).toHaveBeenLastCalledWith(100, expect.anything());
+    expect(computed.get()).toBe(100);
+  });
+});
