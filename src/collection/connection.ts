@@ -1,0 +1,109 @@
+import type { CollectionDownMessage, CollectionUpMessage } from '@collection/protocol';
+import type { DisposableCancel } from '@core/commonTypes';
+import disposable from '@lib/disposable';
+
+export type {
+  CollectionDownMessage,
+  CollectionUpMessage,
+  Cursor,
+  Digest,
+  DigestMode,
+  MutationId,
+  RejectReason,
+} from '@collection/protocol';
+
+export abstract class Connection<TIn, TOut> {
+  protected listeners: Set<{
+    domain: string;
+    onMessage: (message: TIn) => void;
+  }> = new Set();
+
+  onMessage(domain: string, onMessage: (message: TIn) => void): DisposableCancel {
+    const listener = { domain, onMessage };
+    this.listeners.add(listener);
+
+    return disposable(() => {
+      this.listeners.delete(listener);
+    });
+  }
+
+  receive(domain: string, messages: TIn[]): void {
+    for (const listener of Array.from(this.listeners)) {
+      if (listener.domain === domain) {
+        for (const message of messages) {
+          listener.onMessage(message);
+        }
+      }
+    }
+  }
+
+  abstract send(domain: string, messages: TOut[]): void;
+}
+
+/** Client side of a connection. Can go offline and online any number of times. */
+export abstract class ClientConnection extends Connection<
+  CollectionDownMessage,
+  CollectionUpMessage
+> {
+  protected connected = false;
+  protected statusListeners: Set<(isConnected: boolean) => void> = new Set();
+
+  get isConnected(): boolean {
+    return this.connected;
+  }
+
+  /** Called whenever the connection is (re-)established or lost. */
+  onStatus(listener: (isConnected: boolean) => void): DisposableCancel {
+    this.statusListeners.add(listener);
+
+    return disposable(() => {
+      this.statusListeners.delete(listener);
+    });
+  }
+
+  protected setConnected(connected: boolean): void {
+    if (this.connected === connected) {
+      return;
+    }
+
+    this.connected = connected;
+
+    for (const listener of Array.from(this.statusListeners)) {
+      listener(connected);
+    }
+  }
+}
+
+/** Server side of a connection. Represents exactly one session: After it is closed, a new connection has to be created. */
+export abstract class ServerConnection<TUser = unknown> extends Connection<
+  CollectionUpMessage,
+  CollectionDownMessage
+> {
+  user?: TUser;
+  protected closed = false;
+  protected closeListeners: Set<() => void> = new Set();
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  onClose(listener: () => void): DisposableCancel {
+    this.closeListeners.add(listener);
+
+    return disposable(() => {
+      this.closeListeners.delete(listener);
+    });
+  }
+
+  protected notifyClose(): void {
+    if (this.closed) {
+      return;
+    }
+
+    this.closed = true;
+
+    for (const listener of Array.from(this.closeListeners)) {
+      listener();
+    }
+  }
+}

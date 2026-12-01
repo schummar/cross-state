@@ -3,6 +3,8 @@
   "compilerOptions": {
     // Benchmarks run as native ESM, which needs explicit extensions.
     "allowImportingTsExtensions": true,
+    // Test helpers export values whose types are inferred, e.g. schemas.
+    "isolatedDeclarations": false,
     "paths": {
       "@*": ["../src/*"]
     }

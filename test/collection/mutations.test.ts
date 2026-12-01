@@ -1,0 +1,608 @@
+import {
+  alice,
+  bob,
+  createEmail,
+  Email,
+  exampleEmails,
+  privateEmailCollection,
+  settle,
+  setup,
+  sortById,
+  type User,
+} from './fixtures';
+import { CollectionRejectError, createClientCollection } from '@collection/client';
+import { createCollection } from '@collection/collection';
+import { DirectConnection } from '@collection/directConnection';
+import { InMemoryStore } from '@collection/inMemoryStore';
+import { ServerCollection } from '@collection/server';
+import { describe, expect, test, vi } from 'vite-plus/test';
+
+const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
+
+describe('optimistic updates', () => {
+  test('local item is updated immediately when update is called', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    const listener = vi.fn();
+    using _ = query.subscribe((state) => listener(state.items.find((x) => x.id === '1')?.subject));
+    await settle();
+    listener.mockClear();
+
+    void peer.client.update(createEmail(1, { subject: 'Updated' }));
+
+    expect(peer.client.getItem('1')?.subject).toBe('Updated');
+    expect(query.get().items.find((x) => x.id === '1')?.subject).toBe('Updated');
+    expect(listener.mock.calls).toEqual([['Updated']]);
+    expect(peer.client.pending).toEqual([{ type: 'put', id: '1' }]);
+  });
+
+  test('local item is removed immediately when delete is called', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    void peer.client.delete('1');
+
+    expect(peer.client.getItem('1')).toBe(undefined);
+    expect(ids(query.get().items)).toEqual(['2', '3']);
+    expect(ids(peer.client.items)).toEqual(['2', '3']);
+  });
+
+  test('new items show up in matching queries immediately', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const mine = peer.client.getQuery({ userId: '1' });
+    const others = peer.client.getQuery({ userId: '2' });
+    using _1 = mine.subscribe(() => undefined);
+    using _2 = others.subscribe(() => undefined);
+    await settle();
+
+    void peer.client.update(createEmail(4));
+
+    expect(ids(mine.get().items)).toEqual(['1', '3', '4']);
+    expect(ids(others.get().items)).toEqual(['2']);
+  });
+
+  test('an item moves between queries immediately', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const mine = peer.client.getQuery({ userId: '1' });
+    const others = peer.client.getQuery({ userId: '2' });
+    using _1 = mine.subscribe(() => undefined);
+    using _2 = others.subscribe(() => undefined);
+    await settle();
+
+    void peer.client.update(createEmail(1, { userId: '2' }));
+
+    expect(ids(mine.get().items)).toEqual(['3']);
+    expect(ids(others.get().items)).toEqual(['1', '2']);
+  });
+
+  test('the server confirms the change and all other clients receive it', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    const other = createPeer(bob);
+    using _1 = peer.client.getQuery({}).subscribe(() => undefined);
+    using _2 = other.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    peer.clear();
+
+    const updated = createEmail(1, { subject: 'Updated' });
+    await peer.client.update(updated);
+    await settle();
+
+    expect(store.get('1')).toEqual({ item: updated, v: 4 });
+    expect(peer.receivedOps()).toEqual([
+      ['update', updated, 4],
+      ['seq', 4],
+      ['ack', [peer.client.clientId, 1], 4],
+    ]);
+    expect(peer.client.pending).toEqual([]);
+    expect(peer.client.getVersion('1')).toBe(4);
+    expect(other.client.getItem('1')).toEqual(updated);
+  });
+
+  test('deletes are confirmed and forwarded', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    const other = createPeer(bob);
+    using _1 = peer.client.getQuery({}).subscribe(() => undefined);
+    using _2 = other.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    await peer.client.delete('1');
+    await settle();
+
+    expect(store.get('1')).toBe(null);
+    expect(ids(peer.client.items)).toEqual(['2', '3']);
+    expect(ids(other.client.items)).toEqual(['2', '3']);
+    expect(peer.client.pending).toEqual([]);
+  });
+
+  test('deleting an item that does not exist is fine', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+
+    await expect(peer.client.delete('nope')).resolves.toBe(undefined);
+    expect(peer.client.pending).toEqual([]);
+  });
+
+  test('subscribers do not see the item flicker when the confirmation arrives', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    const subjects: unknown[] = [];
+    using _ = query.subscribe((state) =>
+      subjects.push(state.items.find((x) => x.id === '1')?.subject),
+    );
+    await settle();
+
+    await peer.client.update(createEmail(1, { subject: 'Updated' }));
+    await settle();
+
+    expect(subjects).toEqual([undefined, 'Hello 1', 'Updated']);
+  });
+
+  test('local update prevails while it is not confirmed, even if other changes arrive', async () => {
+    const { createPeer, server } = setup({ connection: { delay: 20 } });
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await vi.waitFor(() => expect(query.get().status).toBe('synced'));
+
+    await server.put(createEmail(1, { subject: 'From server' }));
+    void peer.client.update(createEmail(1, { subject: 'Local' }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // The server's change has arrived, the confirmation has not
+    expect(peer.client.getVersion('1')).toBe(4);
+    expect(peer.client.getItem('1')?.subject).toBe('Local');
+
+    await vi.waitFor(() => expect(peer.client.pending).toEqual([]));
+    expect(peer.client.getItem('1')?.subject).toBe('Local');
+    expect(peer.client.getVersion('1')).toBe(5);
+  });
+
+  test('multiple changes to the same item are applied in order', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    void peer.client.update(createEmail(1, { subject: 'a' }));
+    void peer.client.delete('1');
+    void peer.client.update(createEmail(1, { subject: 'b' }));
+    const last = peer.client.update(createEmail(1, { subject: 'c' }));
+
+    expect(peer.client.getItem('1')?.subject).toBe('c');
+    expect(peer.client.pending).toHaveLength(4);
+
+    await last;
+    await settle();
+
+    expect(store.get('1')?.item.subject).toBe('c');
+    expect(peer.client.getItem('1')?.subject).toBe('c');
+    expect(peer.client.pending).toEqual([]);
+  });
+
+  test('the later update prevails when two clients update the same item at the same time', async () => {
+    const { createPeer, store } = setup();
+    const peer1 = createPeer();
+    const peer2 = createPeer(bob);
+    using _1 = peer1.client.getQuery({}).subscribe(() => undefined);
+    using _2 = peer2.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    void peer1.client.update(createEmail(1, { subject: 'First' }));
+    void peer2.client.update(createEmail(1, { subject: 'Second' }));
+
+    expect(peer1.client.getItem('1')?.subject).toBe('First');
+    expect(peer2.client.getItem('1')?.subject).toBe('Second');
+
+    await settle();
+
+    expect(store.get('1')?.item.subject).toBe('Second');
+    expect(peer1.client.getItem('1')?.subject).toBe('Second');
+    expect(peer2.client.getItem('1')?.subject).toBe('Second');
+  });
+
+  test('items that are not part of any query disappear after they are confirmed', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({ userId: '1' }).subscribe(() => undefined);
+    await settle();
+
+    const promise = peer.client.update(createEmail(9, { userId: '2' }));
+    expect(peer.client.getItem('9')).toBeDefined();
+
+    await promise;
+    expect(store.get('9')).not.toBe(null);
+    expect(peer.client.getItem('9')).toBe(undefined);
+  });
+});
+
+describe('rejected mutations', () => {
+  function setupPrivate() {
+    const store = new InMemoryStore({
+      collection: privateEmailCollection,
+      initialData: exampleEmails,
+    });
+    const server = new ServerCollection({ collection: privateEmailCollection, store });
+    const onReject = vi.fn();
+
+    function createPeer(user: User) {
+      const link = new DirectConnection<User>({
+        user,
+        accept: (connection) => server.connect(connection),
+      });
+      const client = createClientCollection({
+        collection: privateEmailCollection,
+        connection: link.client,
+        onReject,
+      });
+      return { link, client };
+    }
+
+    return { store, server, createPeer, onReject };
+  }
+
+  test('a forbidden update is rolled back', async () => {
+    const { createPeer, store, onReject } = setupPrivate();
+    const { client } = createPeer(alice);
+    const query = client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    // Trying to hand over an email to another user
+    const item = createEmail(1, { userId: '2' });
+    const promise = client.update(item);
+    expect(client.getItem('1')?.userId).toBe('2');
+
+    await expect(promise).rejects.toThrow(CollectionRejectError);
+    await expect(promise).rejects.toMatchObject({
+      rejection: { type: 'put', id: '1', reason: 'forbidden', item },
+    });
+
+    expect(ids(query.get().items)).toEqual(['1', '3']);
+    expect(client.getItem('1')).toEqual(exampleEmails[0]);
+    expect(client.pending).toEqual([]);
+    expect(store.get('1')?.item).toEqual(exampleEmails[0]);
+    expect(onReject).toHaveBeenCalledExactlyOnceWith({
+      type: 'put',
+      id: '1',
+      item,
+      reason: 'forbidden',
+      message: undefined,
+    });
+  });
+
+  test("users can not change or delete other users' items", async () => {
+    const { createPeer, store } = setupPrivate();
+    const { client } = createPeer(alice);
+
+    await expect(client.update(createEmail(2, { userId: '1' }))).rejects.toMatchObject({
+      rejection: { reason: 'forbidden' },
+    });
+    await expect(client.delete('2')).rejects.toMatchObject({
+      rejection: { type: 'delete', id: '2', reason: 'forbidden' },
+    });
+    expect(store.get('2')?.item).toEqual(exampleEmails[1]);
+  });
+
+  test('a forbidden delete is rolled back', async () => {
+    const { createPeer } = setupPrivate();
+    const { client } = createPeer({ id: '0', name: 'Admin', isAdmin: true });
+    const reader = createPeer(alice).client;
+    using _ = reader.getQuery({}).subscribe(() => undefined);
+    using __ = client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    await client.update(createEmail(1, { userId: '2' }));
+    await settle();
+    expect(ids(reader.items)).toEqual(['3']);
+
+    const promise = reader.delete('2');
+    await expect(promise).rejects.toThrow('Mutation rejected: forbidden');
+  });
+
+  test('an invalid item is rejected', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    const promise = peer.client.update({ id: '1', subject: 42 } as any);
+
+    await expect(promise).rejects.toMatchObject({
+      rejection: { reason: 'invalid', message: expect.any(String) },
+    });
+    expect(store.get('1')?.item).toEqual(exampleEmails[0]);
+    expect(peer.client.getItem('1')).toEqual(exampleEmails[0]);
+  });
+
+  test('ignoring the result of a rejected mutation does not cause unhandled rejections', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+
+    void peer.client.update({ id: '1', subject: 42 } as any);
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    process.off('unhandledRejection', unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  test('errors of the store are reported as rejection', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(store, 'put').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+
+    await expect(peer.client.update(createEmail(1))).rejects.toMatchObject({
+      rejection: { reason: 'error' },
+    });
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  test('later mutations still work after a rejection', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+
+    await expect(peer.client.update({ id: '1' } as any)).rejects.toThrow();
+    await peer.client.update(createEmail(1, { subject: 'Valid' }));
+
+    expect(store.get('1')?.item.subject).toBe('Valid');
+  });
+});
+
+describe('write authorization', () => {
+  function setupWith(authorizeWrite: any) {
+    const collection = createCollection({
+      domain: 'email',
+      schema: Email,
+      id: 'id',
+      ...(authorizeWrite === undefined ? {} : { authorizeWrite }),
+    });
+    const store = new InMemoryStore({ collection, initialData: exampleEmails });
+    const server = new ServerCollection({ collection, store });
+    const link = new DirectConnection<User>({
+      user: alice,
+      accept: (connection) => server.connect(connection),
+    });
+    const client = createClientCollection({ collection, connection: link.client });
+
+    return { store, server, client };
+  }
+
+  test('by default, clients can read but not write', async () => {
+    const { store, client } = setupWith(undefined);
+
+    expect(await client.get({})).toEqual(exampleEmails);
+    await expect(client.update(createEmail(1, { subject: 'Nope' }))).rejects.toMatchObject({
+      rejection: { reason: 'forbidden' },
+    });
+    await expect(client.update(createEmail(9))).rejects.toMatchObject({
+      rejection: { reason: 'forbidden' },
+    });
+    await expect(client.delete('1')).rejects.toMatchObject({
+      rejection: { reason: 'forbidden' },
+    });
+    expect(store.list({}, null).map((x) => x.item)).toEqual(exampleEmails);
+  });
+
+  test('the server itself can always write', async () => {
+    const { server, client } = setupWith(undefined);
+    using _ = client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    await server.put(createEmail(1, { subject: 'By server' }));
+    await settle();
+
+    expect(client.getItem('1')?.subject).toBe('By server');
+  });
+
+  test('authorizeWrite: false turns off the check', async () => {
+    const { store, client } = setupWith(false);
+
+    await client.update(createEmail(1, { subject: 'Yes' }));
+    await client.delete('2');
+
+    expect(store.get('1')?.item.subject).toBe('Yes');
+    expect(store.get('2')).toBe(null);
+  });
+
+  test('a function decides per write and sees the old and the new item', async () => {
+    const authorizeWrite = vi.fn(
+      ({ newItem }: { newItem: Email | null }) => newItem?.subject !== 'Forbidden',
+    );
+    const { client } = setupWith(authorizeWrite);
+
+    await client.update(createEmail(1, { subject: 'Allowed' }));
+    await expect(client.update(createEmail(1, { subject: 'Forbidden' }))).rejects.toThrow();
+    await client.delete('2');
+
+    expect(authorizeWrite.mock.calls).toEqual([
+      [{ oldItem: exampleEmails[0], newItem: createEmail(1, { subject: 'Allowed' }) }, alice],
+      [
+        {
+          oldItem: createEmail(1, { subject: 'Allowed' }),
+          newItem: createEmail(1, { subject: 'Forbidden' }),
+        },
+        alice,
+      ],
+      [{ oldItem: exampleEmails[1], newItem: null }, alice],
+    ]);
+  });
+});
+
+describe('write policy "rejectStale"', () => {
+  test('a write is rejected if the item has changed since the client has last seen it', async () => {
+    const { createPeer, store, server } = setup({
+      server: { writePolicy: 'rejectStale' },
+      connection: { delay: 10 },
+    });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await vi.waitFor(() => expect(peer.client.items).toHaveLength(3));
+
+    await server.put(createEmail(1, { subject: 'From server' }));
+    const promise = peer.client.update(createEmail(1, { subject: 'Local' }));
+
+    await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    expect(store.get('1')?.item.subject).toBe('From server');
+    await vi.waitFor(() => expect(peer.client.getItem('1')?.subject).toBe('From server'));
+  });
+
+  test('a write based on the current version is accepted', async () => {
+    const { createPeer, store } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    await peer.client.update(createEmail(1, { subject: 'a' }));
+    await settle();
+    await peer.client.update(createEmail(1, { subject: 'b' }));
+    await peer.client.update(createEmail(8));
+    await peer.client.delete('2');
+
+    expect(store.get('1')?.item.subject).toBe('b');
+    expect(store.get('8')).not.toBe(null);
+    expect(store.get('2')).toBe(null);
+  });
+
+  test('creating an item that already exists is rejected', async () => {
+    const { createPeer } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+
+    // The client does not know the item, so it assumes that it creates it
+    await expect(peer.client.update(createEmail(1))).rejects.toMatchObject({
+      rejection: { reason: 'conflict' },
+    });
+  });
+});
+
+describe('offline', () => {
+  test('mutations are kept while offline and sent when the connection comes back', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+    peer.clear();
+
+    const promise1 = peer.client.update(createEmail(1, { subject: 'Offline' }));
+    const promise2 = peer.client.update(createEmail(4));
+    const promise3 = peer.client.delete('2');
+    await settle();
+
+    expect(peer.sentOps()).toEqual([]);
+    expect(store.get('1')?.item.subject).toBe('Hello 1');
+    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+    expect(peer.client.pending).toHaveLength(3);
+
+    peer.link.connect();
+    await Promise.all([promise1, promise2, promise3]);
+    await settle();
+
+    expect(store.get('1')?.item.subject).toBe('Offline');
+    expect(store.get('4')).not.toBe(null);
+    expect(store.get('2')).toBe(null);
+    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+    expect(peer.client.pending).toEqual([]);
+    expect(query.get().status).toBe('synced');
+  });
+
+  test('offline changes win over changes that happened on the server in the meantime', async () => {
+    const { createPeer, store, server } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+
+    void peer.client.update(createEmail(1, { subject: 'Offline' }));
+    await server.put(createEmail(1, { subject: 'Server' }));
+    await server.put(createEmail(3, { subject: 'Server' }));
+    peer.link.connect();
+    await settle();
+
+    expect(store.get('1')?.item.subject).toBe('Offline');
+    expect(peer.client.getItem('1')?.subject).toBe('Offline');
+    expect(peer.client.getItem('3')?.subject).toBe('Server');
+  });
+
+  test('mutations whose confirmation got lost are sent again, but not applied twice', async () => {
+    const { createPeer, store, server } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    // The server processes the mutation, but the connection breaks before the answer arrives
+    const put = store.put.bind(store);
+    const spy = vi.spyOn(store, 'put').mockImplementation((...args) => {
+      peer.link.disconnect();
+      return put(...args);
+    });
+    const promise = peer.client.update(createEmail(1, { subject: 'Mine' }));
+    await settle();
+    spy.mockRestore();
+    expect(store.get('1')?.item.subject).toBe('Mine');
+    expect(peer.client.pending).toHaveLength(1);
+
+    // Somebody else changes the item afterwards
+    await server.put(createEmail(1, { subject: 'Theirs' }));
+    peer.clear();
+    peer.link.connect();
+    await promise;
+    await settle();
+
+    expect(peer.sentOps('put')).toHaveLength(1);
+    expect(peer.receivedOps('ack')).toEqual([['ack', [peer.client.clientId, 1], null]]);
+    expect(store.get('1')?.item.subject).toBe('Theirs');
+    expect(peer.client.getItem('1')?.subject).toBe('Theirs');
+    expect(peer.client.pending).toEqual([]);
+  });
+
+  test('mutations that did not reach the server are sent again', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    const promise = peer.client.update(createEmail(1, { subject: 'Mine' }));
+    peer.link.disconnect();
+    await settle();
+    expect(store.get('1')?.item.subject).toBe('Hello 1');
+
+    peer.link.connect();
+    await promise;
+
+    expect(store.get('1')?.item.subject).toBe('Mine');
+  });
+
+  test('the order of mutations is preserved across reconnects', async () => {
+    const { createPeer, store } = setup();
+    const peer = createPeer();
+    peer.link.disconnect();
+
+    for (let index = 0; index < 20; index++) {
+      void peer.client.update(createEmail(1, { subject: `Version ${index}` }));
+    }
+
+    peer.link.connect();
+    peer.link.disconnect();
+    peer.link.connect();
+    await settle();
+
+    expect(store.get('1')?.item.subject).toBe('Version 19');
+    expect(peer.client.pending).toEqual([]);
+  });
+});

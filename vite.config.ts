@@ -140,6 +140,8 @@ export default defineConfig({
       'patches/register': 'src/patches/register.ts',
       'persist/index': 'src/persist/index.ts',
       'persist/register': 'src/persist/register.ts',
+      'collection/index': 'src/collection/index.ts',
+      'collection/react': 'src/collection/useCollection.ts',
     },
     platform: 'neutral',
     sourcemap: true,

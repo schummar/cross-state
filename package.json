@@ -51,6 +51,14 @@
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
     },
+    "./collection": {
+      "import": "./dist/collection/index.js",
+      "require": "./dist/collection/index.cjs"
+    },
+    "./collection/react": {
+      "import": "./dist/collection/react.js",
+      "require": "./dist/collection/react.cjs"
+    },
     "./mutative": {
       "import": "./dist/mutative/index.js",
       "require": "./dist/mutative/index.cjs"
@@ -124,7 +132,9 @@
     "swc-node": "^1.0.0",
     "typescript": "^6.0.3",
     "vite-plus": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "mutative": ">=1.0.3",
