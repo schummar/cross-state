@@ -107,3 +107,107 @@ describe('store.once', () => {
     await expect(promise).resolves.toBe(1);
   });
 });
+
+/** Counts the abort listeners currently registered on each signal, by wrapping the signal's event methods. */
+function trackAbortListeners() {
+  const listeners = new Map<AbortSignal, Set<unknown>>();
+
+  // Patch the prototype that actually defines the methods for signals in this environment.
+  let proto: any = Object.getPrototypeOf(new AbortController().signal);
+  while (proto && !Object.prototype.hasOwnProperty.call(proto, 'addEventListener')) {
+    proto = Object.getPrototypeOf(proto);
+  }
+  const { addEventListener, removeEventListener } = proto;
+
+  proto.addEventListener = function (this: AbortSignal, ...args: any[]) {
+    if (args[0] === 'abort' && this instanceof AbortSignal) {
+      let set = listeners.get(this);
+      if (!set) {
+        set = new Set();
+        listeners.set(this, set);
+      }
+      set.add(args[1]);
+    }
+    return addEventListener.apply(this, args);
+  };
+
+  proto.removeEventListener = function (this: AbortSignal, ...args: any[]) {
+    if (args[0] === 'abort') {
+      listeners.get(this)?.delete(args[1]);
+    }
+    return removeEventListener.apply(this, args);
+  };
+
+  return {
+    count: (signal: AbortSignal) => listeners.get(signal)?.size ?? 0,
+    /** Abort listeners left on signals other than the given ones. */
+    others: (...known: AbortSignal[]) =>
+      [...listeners].filter(([signal]) => !known.includes(signal)).map(([, set]) => set.size),
+    restore() {
+      proto.addEventListener = addEventListener;
+      proto.removeEventListener = removeEventListener;
+    },
+  };
+}
+
+describe('store.once abort listeners', () => {
+  const tracker = { current: undefined as ReturnType<typeof trackAbortListeners> | undefined };
+
+  beforeEach(() => {
+    tracker.current = trackAbortListeners();
+  });
+
+  afterEach(() => {
+    tracker.current?.restore();
+  });
+
+  const cases: [
+    string,
+    (
+      store: ReturnType<typeof createStore<number | undefined>>,
+      promise: any,
+      ac: AbortController,
+    ) => unknown,
+  ][] = [
+    ['resolve', (store) => store.set(1)],
+    ['cancel', (_store, promise) => promise.cancel()],
+    ['abort', (_store, _promise, ac) => ac.abort('stop')],
+    ['timeout', () => vi.advanceTimersByTime(1000)],
+  ];
+
+  for (const [name, settle] of cases) {
+    test(`are removed from both signals after ${name}`, async () => {
+      const store = createStore<number | undefined>(undefined);
+      const ac = new AbortController();
+      const promise = store.once({ signal: ac.signal, timeout: 1000 });
+      promise.catch(() => undefined);
+
+      expect(tracker.current!.count(ac.signal)).toBe(1);
+
+      settle(store, promise, ac);
+      await promise.catch(() => undefined);
+
+      expect(tracker.current!.count(ac.signal)).toBe(0);
+      // At most the rejection listener PromiseWithCancel itself puts on its internal signal remains.
+      expect(Math.max(0, ...tracker.current!.others(ac.signal))).toBeLessThanOrEqual(1);
+    });
+  }
+
+  test('are removed from both signals when the condition throws', async () => {
+    const store = createStore(0);
+    const ac = new AbortController();
+    const promise = store.once(
+      (value) => {
+        if (value > 0) throw new Error('broken');
+        return false;
+      },
+      { signal: ac.signal },
+    );
+
+    store.set(1);
+    await expect(promise).rejects.toThrow('broken');
+
+    expect(tracker.current!.count(ac.signal)).toBe(0);
+    expect(Math.max(0, ...tracker.current!.others(ac.signal))).toBeLessThanOrEqual(1);
+  });
+});
