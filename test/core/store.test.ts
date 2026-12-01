@@ -366,3 +366,17 @@ describe('static store', () => {
     expect(state.get()).toBe(2);
   });
 });
+
+describe('effect option', () => {
+  test('respects retain when given as { effect, retain }', () => {
+    vi.useFakeTimers();
+    const teardown = vi.fn();
+    const store = createStore(1, { effect: { effect: () => teardown, retain: 1000 } });
+
+    store.subscribe(() => undefined)();
+    expect(teardown).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1000);
+    expect(teardown).toHaveBeenCalledTimes(1);
+  });
+});

@@ -114,7 +114,7 @@ export class Store<T> {
     if (options.effect instanceof Function) {
       this.addEffect(options.effect);
     } else if (options.effect) {
-      this.addEffect(options.effect.effect);
+      this.addEffect(options.effect.effect, { retain: options.effect.retain });
     }
   }
 
