@@ -225,13 +225,6 @@ export class Store<T> {
       innerListener = debounce(notifyListener, debounceOption);
     }
 
-    // With `waitOnRunNow: false`, only changes are debounced, not the initial call.
-    const runNowImmediately =
-      !throttleOption &&
-      typeof debounceOption === 'object' &&
-      'waitOnRunNow' in debounceOption &&
-      debounceOption.waitOnRunNow === false;
-
     const listeners = passive ? this.passiveListeners : this.activeListeners;
     listeners.add(innerListener);
 
@@ -248,7 +241,15 @@ export class Store<T> {
     isSetup = true;
 
     if (runNow) {
-      (runNowImmediately ? notifyListener : innerListener)();
+      // With `waitOnRunNow: false`, only changes are debounced, not the initial call.
+      const runImmediately =
+        innerListener !== notifyListener &&
+        !throttleOption &&
+        typeof debounceOption === 'object' &&
+        'waitOnRunNow' in debounceOption &&
+        debounceOption.waitOnRunNow === false;
+
+      (runImmediately ? notifyListener : innerListener)();
     } else {
       previousValue = passive
         ? this.calculatedValue && { value: this.calculatedValue.value }
