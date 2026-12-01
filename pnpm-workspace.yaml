@@ -3,7 +3,7 @@ packages:
 allowBuilds:
   '@swc/core': false
   esbuild: false
-  mongodb-memory-server: set this to true or false
+  mongodb-memory-server: false
   nx: false
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
