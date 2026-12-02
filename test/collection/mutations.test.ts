@@ -15,7 +15,7 @@ import { createCollection } from '@collection/collection';
 import { DirectConnection } from '@collection/directConnection';
 import { InMemoryStore } from '@collection/inMemoryStore';
 import { ServerCollection } from '@collection/server';
-import { describe, expect, test, vi } from 'vite-plus/test';
+import { afterEach, describe, expect, test, vi } from 'vite-plus/test';
 
 const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
 
@@ -494,6 +494,167 @@ describe('write policy "rejectStale"', () => {
     await expect(peer.client.put(createEmail(1))).rejects.toMatchObject({
       rejection: { reason: 'conflict' },
     });
+  });
+});
+
+describe('changes that were held back', () => {
+  async function setupHeld(clientOptions = {}, serverOptions = {}) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-01T12:00:00Z'));
+
+    const context = setup({ server: serverOptions });
+    const peer = context.createPeer(undefined, clientOptions);
+    const query = peer.client.getQuery({});
+    query.subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+
+    const later = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
+    return { ...context, peer, query, later };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test('are only applied if the item has not changed in the meantime', async () => {
+    const { peer, server, store, later } = await setupHeld();
+    const onServer = peer.client.put(createEmail(1, { subject: 'Held, changed on server' }));
+    const untouched = peer.client.put(createEmail(2, { subject: 'Held, untouched' }));
+
+    later(60);
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.clear();
+    peer.link.connect();
+
+    await expect(onServer).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    await expect(untouched).resolves.toBe(undefined);
+    await settle();
+
+    expect(peer.sentOps('put').map((message) => message[4])).toEqual([true, true]);
+    expect(store.get('1')?.item.subject).toBe('Server');
+    expect(store.get('2')?.item.subject).toBe('Held, untouched');
+    expect(peer.client.getItem('1')?.subject).toBe('Server');
+  });
+
+  test('changes that are sent right away are not conditional', async () => {
+    const { peer, server, store, later } = await setupHeld();
+    const promise = peer.client.put(createEmail(1, { subject: 'Quick' }));
+
+    later(5);
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.clear();
+    peer.link.connect();
+    await promise;
+
+    expect(peer.sentOps('put')[0]).toHaveLength(4);
+    expect(store.get('1')?.item.subject).toBe('Quick');
+  });
+
+  test('a held create only succeeds if the item still does not exist', async () => {
+    const { peer, server, store, later } = await setupHeld();
+    const taken = peer.client.put(createEmail(7, { subject: 'Mine' }));
+    const free = peer.client.put(createEmail(8, { subject: 'Mine' }));
+
+    later(60);
+    await server.put(createEmail(7, { subject: 'Somebody else was first' }));
+    peer.link.connect();
+
+    await expect(taken).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    await free;
+    expect(store.get('7')?.item.subject).toBe('Somebody else was first');
+    expect(store.get('8')?.item.subject).toBe('Mine');
+  });
+
+  test('held deletes are checked the same way', async () => {
+    const { peer, server, store, later } = await setupHeld();
+    const changed = peer.client.delete('1');
+    const unchanged = peer.client.delete('2');
+    const gone = peer.client.delete('3');
+
+    later(60);
+    await server.put(createEmail(1, { subject: 'Still needed' }));
+    await server.delete('3');
+    peer.link.connect();
+
+    await expect(changed).rejects.toMatchObject({
+      rejection: { type: 'delete', reason: 'conflict' },
+    });
+    await unchanged;
+    await gone;
+    await settle();
+    expect(store.get('1')?.item.subject).toBe('Still needed');
+    expect(store.get('2')).toBe(null);
+    expect(peer.client.getItem('1')?.subject).toBe('Still needed');
+  });
+
+  test('the age counts from when the change was made, not from the last attempt', async () => {
+    const { peer, server, later } = await setupHeld({ conditionalAfter: { seconds: 30 } });
+    const promise = peer.client.put(createEmail(1, { subject: 'Held' }));
+
+    // Several short phases without a connection add up
+    for (let attempt = 0; attempt < 4; attempt++) {
+      later(10);
+    }
+
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.clear();
+    peer.link.connect();
+
+    await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    expect(peer.sentOps('put')[0]?.[4]).toBe(true);
+  });
+
+  test('conditionalAfter: 0 makes every change conditional', async () => {
+    const { peer, server } = await setupHeld({ conditionalAfter: 0 });
+    const promise = peer.client.put(createEmail(1, { subject: 'Mine' }));
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.link.connect();
+
+    await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+  });
+
+  test('conditionalAfter: Infinity never does', async () => {
+    const { peer, server, store, later } = await setupHeld({ conditionalAfter: Infinity });
+    const promise = peer.client.put(createEmail(1, { subject: 'Mine' }));
+
+    later(60 * 60 * 24 * 365);
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.clear();
+    peer.link.connect();
+    await promise;
+
+    expect(peer.sentOps('put')[0]).toHaveLength(4);
+    expect(store.get('1')?.item.subject).toBe('Mine');
+  });
+
+  test('rejections arrive through onReject', async () => {
+    const onReject = vi.fn();
+    const { peer, server, later } = await setupHeld({ onReject });
+    void peer.client.put(createEmail(1, { subject: 'Held' }));
+
+    later(60);
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.link.connect();
+    await settle();
+
+    expect(onReject).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: 'put', id: '1', reason: 'conflict' }),
+    );
+  });
+
+  test('with the write policy rejectStale, the option makes no difference', async () => {
+    const { peer, server, later } = await setupHeld(
+      { conditionalAfter: Infinity },
+      { writePolicy: 'rejectStale' },
+    );
+    const promise = peer.client.put(createEmail(1, { subject: 'Quick' }));
+
+    later(1);
+    await server.put(createEmail(1, { subject: 'Server' }));
+    peer.link.connect();
+
+    await expect(promise).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
   });
 });
 

@@ -28,13 +28,13 @@ describe.each([
   ['sync storage', undefined],
   ['async storage', 2],
 ])('several clients with one storage (%s)', (_name, delay) => {
-  function setupTabs() {
+  function setupTabs(persistPending = false) {
     const context = setup();
     const storage = new TestStorage(delay);
     const locks = new FakeLocks();
 
     const openTab = () => {
-      const peer = context.createPeer(undefined, { storage, locks });
+      const peer = context.createPeer(undefined, { storage, locks, persistPending });
       const query = peer.client.getQuery({});
       const cancel = query.subscribe(() => undefined);
       return { ...peer, query, cancel };
@@ -111,8 +111,8 @@ describe.each([
     expect(second.query.get()).toMatchObject({ status: 'local', items: exampleEmails });
   });
 
-  test('pending changes of the first client are not sent by the others', async () => {
-    const { openTab, store } = setupTabs();
+  test('with persistPending: pending changes of the first client are not sent by the others', async () => {
+    const { openTab, store } = setupTabs(true);
     const first = openTab();
     await synced(first);
     first.link.disconnect();
@@ -128,8 +128,8 @@ describe.each([
     expect(store.get('1')?.item.subject).toBe('Hello 1');
   });
 
-  test('when the first client is gone, the next one takes over the storage with its own state', async () => {
-    const { openTab, server, stored, storedItem, storage } = setupTabs();
+  test('with persistPending: when the first client is gone, the next one takes over the storage with its own state', async () => {
+    const { openTab, server, stored, storedItem, storage } = setupTabs(true);
     const first = openTab();
     const second = openTab();
     await synced(first, second);
@@ -167,8 +167,8 @@ describe.each([
     expect(storage.items.size).toBe(5);
   });
 
-  test('pending changes of a client that is gone are sent by the one that takes over', async () => {
-    const { openTab, store, stored } = setupTabs();
+  test('with persistPending: pending changes of a client that is gone are sent by the one that takes over', async () => {
+    const { openTab, store, stored } = setupTabs(true);
     const first = openTab();
     const second = openTab();
     await synced(first, second);
@@ -189,6 +189,33 @@ describe.each([
     expect(ids(second.query.get().items)).toEqual(['1', '2']);
     await second.client.flushStorage();
     expect(stored('out')).toEqual([]);
+  });
+
+  test('by default, pending changes stay out of the storage - also when taking over', async () => {
+    const { openTab, server, stored, storedItem } = setupTabs();
+    const first = openTab();
+    const second = openTab();
+    await synced(first, second);
+
+    first.link.disconnect();
+    void first.client.put(createEmail(1, { subject: 'Pending in first tab' }));
+    await first.client.flushStorage();
+    expect(stored('out')).toEqual([]);
+
+    await server.put(createEmail(4));
+    await vi.waitFor(() => expect(ids(second.query.get().items)).toEqual(['1', '2', '3', '4']));
+    second.link.disconnect();
+    void second.client.put(createEmail(5));
+
+    first.client.dispose();
+    await vi.waitFor(() => expect(second.client.isPersisting.get()).toBe(true));
+    await second.client.flushStorage();
+
+    // The second tab has stored what the server confirmed - and nothing that is pending anywhere
+    expect(stored('item')).toEqual(['"1"', '"2"', '"3"', '"4"']);
+    expect(storedItem('1').subject).toBe('Hello 1');
+    expect(stored('out')).toEqual([]);
+    expect(second.client.pending).toEqual([{ type: 'put', id: '5' }]);
   });
 
   test('a client that knows less than the storage adopts what the storage knows when taking over', async () => {

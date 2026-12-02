@@ -705,7 +705,7 @@ export class ServerCollection<TCollection extends Collection> {
     message: CollectionUpMessage & { 0: 'put' | 'delete' },
   ): Promise<void> {
     const { collection, store } = this.options;
-    const [op, mutationId, payload, baseVersion] = message;
+    const [op, mutationId, payload, baseVersion, conditional] = message;
     const [clientId, n] = mutationId;
 
     const reject = (reason: RejectReason, text?: string) => {
@@ -719,8 +719,11 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     try {
+      // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
       const writeOptions =
-        this.options.writePolicy === 'rejectStale' ? { ifVersion: baseVersion } : undefined;
+        this.options.writePolicy === 'rejectStale' || conditional === true
+          ? { ifVersion: baseVersion }
+          : undefined;
 
       if (op === 'put') {
         let result = collection.schema['~standard'].validate(payload);

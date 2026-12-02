@@ -1,4 +1,5 @@
 import { createEmail, exampleEmails, settle, setup, sortById, TestStorage } from './fixtures';
+import { guardPendingChanges } from '@collection/client';
 import { describe, expect, test, vi } from 'vite-plus/test';
 
 const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
@@ -8,7 +9,7 @@ describe.each([
   ['async storage', 2],
 ])('persistence with %s', (_name, delay) => {
   async function synced(storage: TestStorage, context: ReturnType<typeof setup>, query = {}) {
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     const collQuery = peer.client.getQuery(query);
     const cancel = collQuery.subscribe(() => undefined);
     await vi.waitFor(() => expect(collQuery.get().status).toBe('synced'));
@@ -39,7 +40,7 @@ describe.each([
     const first = await synced(storage, context);
     first.link.disconnect();
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
     await peer.client.ready;
 
@@ -56,7 +57,7 @@ describe.each([
     const context = setup();
     await synced(storage, context, { userId: '1' });
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
     await peer.client.ready;
 
@@ -140,7 +141,7 @@ describe.each([
     first.client.dispose();
 
     // Reload while still offline: The local changes are visible
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
     await peer.client.ready;
     const query = peer.client.getQuery({});
@@ -177,7 +178,7 @@ describe.each([
     void first.client.put(createEmail(1, { subject: 'Old session' }));
     await first.client.flushStorage();
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     void peer.client.put(createEmail(1, { subject: 'New session' }));
     await vi.waitFor(() => expect(peer.client.pending).toEqual([]));
 
@@ -206,12 +207,12 @@ describe.each([
       const storage = new TestStorage(delay);
       const context = setup();
       vi.setSystemTime(new Date('2026-01-01'));
-      const first = context.createPeer(undefined, { storage });
+      const first = context.createPeer(undefined, { storage, persistPending: true });
       await first.client.get({ userId: '1' });
       await first.client.flushStorage();
 
       vi.setSystemTime(new Date('2026-01-05'));
-      const second = context.createPeer(undefined, { storage });
+      const second = context.createPeer(undefined, { storage, persistPending: true });
       await second.client.get({ userId: '2' });
       await second.client.flushStorage();
       expect(Array.from(storage.items.keys()).filter((key) => key.includes(':item:'))).toHaveLength(
@@ -256,11 +257,105 @@ describe.each([
     const context = setup();
     await synced(storage, context);
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     const emails = await peer.client.get({});
 
     expect(emails).toEqual(exampleEmails);
     expect(peer.sentOps('enable')[0]?.[3]).toEqual(context.server.cursor);
+  });
+});
+
+describe('pending changes', () => {
+  test('are not persisted by default: a reload drops them', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const first = context.createPeer(undefined, { storage });
+    await first.client.get({});
+    first.link.disconnect();
+
+    void first.client.put(createEmail(1, { subject: 'Not confirmed' }));
+    void first.client.delete('2');
+    await first.client.flushStorage();
+
+    expect(first.client.pending).toHaveLength(2);
+    expect(Array.from(storage.items.keys()).filter((key) => key.includes(':out:'))).toEqual([]);
+
+    const reloaded = context.createPeer(undefined, { storage });
+    expect(reloaded.client.pending).toEqual([]);
+    expect(await reloaded.client.get({})).toEqual(exampleEmails);
+    expect(context.store.get('1')?.item.subject).toBe('Hello 1');
+  });
+
+  test('left over entries are cleaned up when persisting is turned off', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const first = context.createPeer(undefined, { storage, persistPending: true });
+    await first.client.get({});
+    first.link.disconnect();
+    void first.client.put(createEmail(1, { subject: 'Persisted' }));
+    await first.client.flushStorage();
+    expect(Array.from(storage.items.keys()).filter((key) => key.includes(':out:'))).toHaveLength(1);
+
+    const reloaded = context.createPeer(undefined, { storage });
+    await reloaded.client.get({});
+    await reloaded.client.flushStorage();
+
+    expect(reloaded.client.pending).toEqual([]);
+    expect(Array.from(storage.items.keys()).filter((key) => key.includes(':out:'))).toEqual([]);
+    expect(context.store.get('1')?.item.subject).toBe('Hello 1');
+  });
+
+  test('hasPendingChanges tells whether something is waiting for confirmation', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const states: boolean[] = [];
+    using _ = peer.client.hasPendingChanges.subscribe((pending) => states.push(pending));
+
+    const first = peer.client.put(createEmail(1, { subject: 'a' }));
+    const second = peer.client.put(createEmail(1, { subject: 'b' }));
+    await Promise.all([first, second]);
+
+    await expect(peer.client.put({ id: 'x' } as any)).rejects.toThrow();
+
+    expect(states).toEqual([false, true, false, true, false]);
+  });
+
+  test('guardPendingChanges asks before leaving the page while something is pending', async () => {
+    const { createPeer } = setup();
+    const a = createPeer();
+    const b = createPeer();
+    const add = vi.spyOn(globalThis, 'addEventListener');
+    const remove = vi.spyOn(globalThis, 'removeEventListener');
+    const calls = (spy: { mock: { calls: unknown[][] } }) =>
+      spy.mock.calls.filter(([type]) => type === 'beforeunload').length;
+
+    const cancel = guardPendingChanges(a.client, b.client);
+    expect(calls(add)).toBe(0);
+
+    const promise = a.client.put(createEmail(1, { subject: 'Updated' }));
+    void b.client.put(createEmail(2, { subject: 'Updated' }));
+    expect(calls(add)).toBe(1);
+
+    // The dialog is requested the standard way
+    const event = new Event('beforeunload', { cancelable: true });
+    globalThis.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+
+    await promise;
+    await settle();
+    expect(calls(remove)).toBe(1);
+
+    b.link.disconnect();
+    void b.client.put(createEmail(2, { subject: 'Again' }));
+    expect(calls(add)).toBe(2);
+
+    cancel();
+    expect(calls(remove)).toBe(2);
+    void a.client.put(createEmail(1, { subject: 'After cancel' }));
+    expect(calls(add)).toBe(2);
+
+    add.mockRestore();
+    remove.mockRestore();
   });
 });
 
@@ -274,7 +369,7 @@ describe('storage failures', () => {
     storage.keys = () => Promise.reject(new Error('unavailable'));
 
     const { createPeer } = setup();
-    const peer = createPeer(undefined, { storage });
+    const peer = createPeer(undefined, { storage, persistPending: true });
 
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     expect(await peer.client.get({})).toEqual(exampleEmails);
@@ -290,12 +385,12 @@ describe('storage failures', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const storage = new TestStorage();
     const context = setup();
-    const first = context.createPeer(undefined, { storage });
+    const first = context.createPeer(undefined, { storage, persistPending: true });
     await first.client.get({});
     await first.client.flushStorage();
     storage.items.set('cross-state:collection:email:item:"1"', '{not json');
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
 
     expect(ids(peer.client.items)).toEqual(['2', '3']);
@@ -307,7 +402,7 @@ describe('storage failures', () => {
   test('meta data is not written for every single change', async () => {
     const storage = new TestStorage(5);
     const context = setup();
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
     await peer.client.flushStorage();

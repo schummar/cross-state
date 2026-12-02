@@ -71,6 +71,19 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    * @default navigator.locks, where available
    */
   locks?: ClientLocks | false;
+  /**
+   * Whether changes that the server has not confirmed yet are written to the storage, so they survive a reload and are sent later.
+   * Meant for offline-first apps. By default they only live as long as the page: A reload drops them - see `guardPendingChanges`.
+   * @default false
+   */
+  persistPending?: boolean;
+  /**
+   * A change that has been waiting for longer than this before it is sent - e.g. because the client was offline - is only applied if the item has not changed on the server in the meantime.
+   * Otherwise it is rejected with reason 'conflict'. That also holds for servers with the write policy 'lastWriteWins'.
+   * 0: always, Infinity: never.
+   * @default { seconds: 10 }
+   */
+  conditionalAfter?: Duration;
   /** Prefix for all storage keys
    * @default `cross-state:collection:${domain}:`
    */
@@ -196,6 +209,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   readonly isConnected: Store<boolean>;
   /** Whether this client is the one that writes to the storage. Always true without a storage or without `locks`. */
   readonly isPersisting: Store<boolean> = new Store<boolean>(true);
+  /** Whether there are changes that the server has not confirmed yet. A store, so it can be subscribed to. */
+  readonly hasPendingChanges: Store<boolean> = new Store<boolean>(false);
   protected releaseLock?: () => void;
 
   /** Items as confirmed by the server */
@@ -717,7 +732,12 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         }
 
         this.outbox.splice(index, 1);
-        this.storage?.setMutation(mutation, true);
+        this.hasPendingChanges.set(this.outbox.length > 0);
+
+        if (this.options.persistPending) {
+          this.storage?.setMutation(mutation, true);
+        }
+
         this.rebuildOverlay();
         this.changed(mutation.key);
 
@@ -739,7 +759,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       case 'resync': {
-        this.resync();
+        const [, wireKey] = message;
+
+        if (wireKey === undefined) {
+          this.resync();
+        } else {
+          const collQuery = this.wire.get(wireKey);
+
+          if (collQuery?.isActive()) {
+            this.enable(collQuery, true);
+          }
+        }
         break;
       }
 
@@ -911,6 +941,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.outbox.push(mutation);
     this.overlay.set(key, type === 'put' ? (payload as GetParam<TCollection, 'item'>) : null);
     this.localOrder = undefined;
+    this.hasPendingChanges.set(true);
     this.persistMutation(mutation);
     this.changed(key);
     this.flushOutbox();
@@ -924,16 +955,31 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     }
 
     const messages: CollectionUpMessage[] = [];
+    const conditionalAfter = calcDuration(this.options.conditionalAfter ?? { seconds: 10 });
+    const now = Date.now();
 
     for (const mutation of this.outbox) {
       if (!mutation.sent) {
         mutation.sent = true;
-        messages.push([
-          mutation.type,
-          [mutation.clientId, mutation.n],
-          mutation.payload,
-          mutation.baseVersion,
-        ]);
+        // The age counts from when the change was made, not from an earlier attempt to send it
+        const conditional = now - mutation.t >= conditionalAfter;
+
+        messages.push(
+          conditional
+            ? [
+                mutation.type,
+                [mutation.clientId, mutation.n],
+                mutation.payload,
+                mutation.baseVersion,
+                true,
+              ]
+            : [
+                mutation.type,
+                [mutation.clientId, mutation.n],
+                mutation.payload,
+                mutation.baseVersion,
+              ],
+        );
       }
     }
 
@@ -1161,6 +1207,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   ///////////////////////////////////////////////////////////////////////////////
 
   protected persistMutation(mutation: PendingMutation<TCollection>): void {
+    if (!this.options.persistPending) {
+      return;
+    }
+
     const { clientId, n, t, type, payload, baseVersion } = mutation;
     this.storage?.setMutation({ clientId, n, t, type, payload, baseVersion });
   }
@@ -1394,7 +1444,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     // Mutations of earlier sessions come first.
     // Unless another client is in charge of the storage: Then they are its business.
-    const mutations = this.storage?.writable === false ? [] : state.mutations;
+    let mutations = this.storage?.writable === false ? [] : state.mutations;
+
+    if (!this.options.persistPending && mutations.length > 0) {
+      // Left over from a time when pending changes were persisted. They are not wanted anymore.
+      for (const mutation of mutations) {
+        this.storage?.setMutation(mutation, true);
+      }
+
+      mutations = [];
+    }
+
     const restored = mutations.map((mutation): PendingMutation<TCollection> => {
       const id = (
         mutation.type === 'put'
@@ -1406,6 +1466,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     });
 
     this.outbox = [...restored, ...this.outbox];
+    this.hasPendingChanges.set(this.outbox.length > 0);
     this.rebuildOverlay();
     this.loaded = true;
 
@@ -1430,6 +1491,56 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.scheduleRelease();
   }
+}
+
+/**
+ * Asks the user for confirmation before they leave or reload the page, while there are changes that the server has not confirmed yet.
+ * Unless `persistPending` is set, those changes would be lost.
+ * @returns a function that removes the guard
+ */
+export function guardPendingChanges(
+  ...clients: { hasPendingChanges: Store<boolean> }[]
+): () => void {
+  const target = globalThis as {
+    addEventListener?: (type: string, listener: (event: Event) => void) => void;
+    removeEventListener?: (type: string, listener: (event: Event) => void) => void;
+  };
+
+  const onBeforeUnload = (event: Event) => {
+    event.preventDefault();
+    // Some browsers only show the dialog if this is set
+    (event as Event & { returnValue: unknown }).returnValue = true;
+  };
+
+  let registered = false;
+
+  const update = () => {
+    const pending = clients.some((client) => client.hasPendingChanges.get());
+
+    if (pending !== registered) {
+      registered = pending;
+
+      // Only registered while needed: The listener alone keeps browsers from caching the page for fast back navigation
+      if (pending) {
+        target.addEventListener?.('beforeunload', onBeforeUnload);
+      } else {
+        target.removeEventListener?.('beforeunload', onBeforeUnload);
+      }
+    }
+  };
+
+  const cancels = clients.map((client) => client.hasPendingChanges.subscribe(update));
+
+  return () => {
+    for (const cancel of cancels) {
+      cancel();
+    }
+
+    if (registered) {
+      registered = false;
+      target.removeEventListener?.('beforeunload', onBeforeUnload);
+    }
+  };
 }
 
 export function createClientCollection<TCollection extends Collection>(

@@ -228,7 +228,7 @@ describe('client collection with IndexedDB storage', () => {
     storage: ReturnType<typeof createStorage>,
     context: ReturnType<typeof setup>,
   ) {
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     const query = peer.client.getQuery({});
     const cancel = query.subscribe(() => undefined);
     await vi.waitFor(() => expect(query.get().status).toBe('synced'));
@@ -249,7 +249,7 @@ describe('client collection with IndexedDB storage', () => {
       'cross-state:collection:email:meta',
     ]);
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
     await peer.client.ready;
 
@@ -292,7 +292,7 @@ describe('client collection with IndexedDB storage', () => {
     await first.client.flushStorage();
     first.client.dispose();
 
-    const peer = context.createPeer(undefined, { storage });
+    const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
     await peer.client.ready;
     const query = peer.client.getQuery({});

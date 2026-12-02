@@ -21,8 +21,21 @@ export type CollectionUpMessage =
   | [op: 'reconcile', key: string, bucketHashes: string[]]
   /** Third step of the revalidation: Request the current state of specific items. */
   | [op: 'pull', key: string, ids: unknown[]]
-  | [op: 'put', mutationId: MutationId, item: unknown, baseVersion: number | null]
-  | [op: 'delete', mutationId: MutationId, id: unknown, baseVersion: number | null];
+  /** `conditional`: Only apply the change if the item still has `baseVersion` - whatever the write policy of the server is. */
+  | [
+      op: 'put',
+      mutationId: MutationId,
+      item: unknown,
+      baseVersion: number | null,
+      conditional?: boolean,
+    ]
+  | [
+      op: 'delete',
+      mutationId: MutationId,
+      id: unknown,
+      baseVersion: number | null,
+      conditional?: boolean,
+    ];
 
 export type CollectionDownMessage =
   /** Sent before anything else if the client's position belongs to another epoch (or is unknown): Versions the client knows are worthless. */
@@ -45,5 +58,5 @@ export type CollectionDownMessage =
   | [op: 'ack', mutationId: MutationId, v: number | null]
   | [op: 'reject', mutationId: MutationId, reason: RejectReason, message?: string]
   /** The server can't guarantee that all changes were delivered. Clients revalidate all queries. */
-  | [op: 'resync']
+  | [op: 'resync', key?: string]
   | [op: 'error', key: string, message: string];
