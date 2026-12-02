@@ -19,6 +19,8 @@ export interface StoredMutation {
   /** The item for 'put', the id for 'delete' */
   payload: unknown;
   baseVersion: number | null;
+  /** The earlier pending change to the same item that this one was made on top of */
+  basedOn?: [clientId: string, n: number];
 }
 
 export interface StoredQuery {

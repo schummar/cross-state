@@ -327,6 +327,8 @@ By default, the last write that reaches the server wins. With `rejectStale`, a w
 new ServerCollection({ collection: todos, store, writePolicy: 'rejectStale' });
 ```
 
+With `rejectStale`, a client can still edit the same item several times in a row without waiting for confirmations: each edit tells the server which of its own pending edits it builds on, and is accepted if the item is as that edit has left it. If the earlier edit is rejected, the ones that build on it are rejected as well.
+
 Under both policies, a write that would not change anything is confirmed without doing anything: no new version, no message to other clients. That is what makes it safe to send a change again when its confirmation got lost - also to another server, and also under `rejectStale`.
 
 ### Writing on the server

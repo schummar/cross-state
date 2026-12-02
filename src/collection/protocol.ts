@@ -26,13 +26,18 @@ export type CollectionUpMessage =
   | [op: 'reconcile', key: string, bucketHashes: string[]]
   /** Third step of the revalidation: Request the current state of specific items. */
   | [op: 'pull', key: string, ids: unknown[]]
-  /** `conditional`: Only apply the change if the item still has `baseVersion` - whatever the write policy of the server is. */
+  /**
+   * `conditional`: Only apply the change if the item still has `baseVersion` - whatever the write policy of the server is.
+   * `basedOn`: The change was made on top of an earlier change of the same client to the same item, which was not confirmed yet.
+   * Where versions are checked, the item has to be as that change has left it.
+   */
   | [
       op: 'put',
       mutationId: MutationId,
       item: unknown,
       baseVersion: number | null,
       conditional?: boolean,
+      basedOn?: MutationId | null,
     ]
   | [
       op: 'delete',
@@ -40,6 +45,7 @@ export type CollectionUpMessage =
       id: unknown,
       baseVersion: number | null,
       conditional?: boolean,
+      basedOn?: MutationId | null,
     ];
 
 export type CollectionDownMessage =

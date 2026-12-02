@@ -860,6 +860,24 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         this.changed(mutation.key);
 
         if (op === 'ack') {
+          const v = message[2];
+
+          // Changes that were made on top of this one can now say which version they are based on.
+          // That is understood by every server, also by one that has not seen this change being made.
+          for (const later of this.outbox) {
+            if (later.basedOn?.[0] === clientId && later.basedOn[1] === n) {
+              if (mutation.type === 'delete') {
+                later.baseVersion = null;
+                later.basedOn = undefined;
+              } else if (v !== null) {
+                later.baseVersion = v;
+                later.basedOn = undefined;
+              }
+
+              this.persistMutation(later);
+            }
+          }
+
           mutation.resolve?.();
         } else {
           const rejection: CollectionRejection<TCollection> = {
@@ -1087,6 +1105,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     payload: unknown,
   ): Promise<void> {
     const key = simpleHash(id);
+    // If the item already has a pending change, this one is made on top of it - not on top of what the server has confirmed
+    const previous = this.outbox.findLast((pending) => pending.key === key);
 
     const mutation: PendingMutation<TCollection> = {
       clientId: this.clientId,
@@ -1095,6 +1115,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       type,
       payload,
       baseVersion: this.base.get(key)?.v ?? null,
+      ...(previous ? { basedOn: [previous.clientId, previous.n] as [string, number] } : {}),
       key,
       id,
       sent: false,
@@ -1133,22 +1154,22 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         // The age counts from when the change was made, not from an earlier attempt to send it
         const conditional = now - mutation.t >= conditionalAfter;
 
-        messages.push(
-          conditional
-            ? [
-                mutation.type,
-                [mutation.clientId, mutation.n],
-                mutation.payload,
-                mutation.baseVersion,
-                true,
-              ]
-            : [
-                mutation.type,
-                [mutation.clientId, mutation.n],
-                mutation.payload,
-                mutation.baseVersion,
-              ],
-        );
+        const message: unknown[] = [
+          mutation.type,
+          [mutation.clientId, mutation.n],
+          mutation.payload,
+          mutation.baseVersion,
+        ];
+
+        if (conditional || mutation.basedOn) {
+          message.push(conditional);
+        }
+
+        if (mutation.basedOn) {
+          message.push(mutation.basedOn);
+        }
+
+        messages.push(message as CollectionUpMessage);
       }
     }
 
@@ -1631,8 +1652,16 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    const { clientId, n, t, type, payload, baseVersion } = mutation;
-    this.storage?.setMutation({ clientId, n, t, type, payload, baseVersion });
+    const { clientId, n, t, type, payload, baseVersion, basedOn } = mutation;
+    this.storage?.setMutation({
+      clientId,
+      n,
+      t,
+      type,
+      payload,
+      baseVersion,
+      ...(basedOn ? { basedOn } : {}),
+    });
   }
 
   protected persistMeta(): void {

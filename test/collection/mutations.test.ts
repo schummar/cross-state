@@ -486,6 +486,154 @@ describe('write policy "rejectStale"', () => {
     expect(store.get('2')).toBe(null);
   });
 
+  test('quick edits to the same item by one client build on each other', async () => {
+    const { createPeer, store } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    // None of these has been confirmed when the next one is made
+    const results = await Promise.allSettled([
+      peer.client.put(createEmail(1, { subject: 'a' })),
+      peer.client.put(createEmail(1, { subject: 'b' })),
+      peer.client.put(createEmail(1, { subject: 'c' })),
+      peer.client.delete('1'),
+      peer.client.put(createEmail(1, { subject: 'd' })),
+      peer.client.put(createEmail(9, { subject: 'new' })),
+      peer.client.put(createEmail(9, { subject: 'new, changed' })),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(
+      Array.from({ length: 7 }, () => 'fulfilled'),
+    );
+    expect(store.get('1')?.item.subject).toBe('d');
+    expect(store.get('9')?.item.subject).toBe('new, changed');
+    await settle();
+    expect(peer.client.getItem('1')?.subject).toBe('d');
+    expect(peer.client.pending).toEqual([]);
+  });
+
+  test('that also works for edits that were queued while offline', async () => {
+    const { createPeer, store } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+
+    const first = peer.client.put(createEmail(1, { subject: 'a' }));
+    const second = peer.client.put(createEmail(1, { subject: 'b' }));
+    peer.link.connect();
+
+    await Promise.all([first, second]);
+    expect(store.get('1')?.item.subject).toBe('b');
+  });
+
+  test('if somebody else gets in between, the later edit is rejected', async () => {
+    const { createPeer, store, server } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    // The second edit only reaches the server after somebody else has changed the item
+    const put = store.put.bind(store);
+    let calls = 0;
+    const spy = vi.spyOn(store, 'put').mockImplementation((...args) => {
+      const result = put(...args);
+
+      if (++calls === 1) {
+        put(createEmail(1, { subject: 'Somebody else' }));
+      }
+
+      return result;
+    });
+
+    const first = peer.client.put(createEmail(1, { subject: 'a' }));
+    const second = peer.client.put(createEmail(1, { subject: 'b' }));
+
+    await first;
+    await expect(second).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    expect(store.get('1')?.item.subject).toBe('Somebody else');
+    spy.mockRestore();
+    void server;
+  });
+
+  test('if an edit is rejected, the ones that build on it are rejected too', async () => {
+    const { createPeer, store, server } = setup({ server: { writePolicy: 'rejectStale' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+    await server.put(createEmail(1, { subject: 'Changed while offline' }));
+
+    const first = peer.client.put(createEmail(1, { subject: 'a' }));
+    const second = peer.client.put(createEmail(1, { subject: 'b' }));
+    const other = peer.client.put(createEmail(2, { subject: 'unrelated' }));
+    peer.link.connect();
+
+    await expect(first).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    await expect(second).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+    await other;
+    expect(store.get('1')?.item.subject).toBe('Changed while offline');
+    expect(store.get('2')?.item.subject).toBe('unrelated');
+  });
+
+  test('once an edit is confirmed, later ones name its version - which every server understands', async () => {
+    const { createPeer } = setup({
+      server: { writePolicy: 'rejectStale' },
+      connection: { delay: 5 },
+    });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await vi.waitFor(() => expect(peer.client.items).toHaveLength(3));
+    const outbox = () =>
+      ((peer.client as any).outbox as { n: number; baseVersion: number; basedOn?: unknown }[]).map(
+        ({ n, baseVersion, basedOn }) => ({ n, baseVersion, basedOn }),
+      );
+
+    const first = peer.client.put(createEmail(1, { subject: 'a' }));
+    void peer.client.put(createEmail(1, { subject: 'b' }));
+    expect(outbox()).toEqual([
+      { n: 1, baseVersion: 1, basedOn: undefined },
+      { n: 2, baseVersion: 1, basedOn: [peer.client.clientId, 1] },
+    ]);
+
+    await first;
+    const remaining = outbox();
+    // Either the second one is confirmed as well by now, or it has been rebased on the confirmed version
+    expect(remaining.every((entry) => entry.baseVersion === 4 && !entry.basedOn)).toBe(true);
+    await vi.waitFor(() => expect(peer.client.pending).toEqual([]));
+  });
+
+  test('under lastWriteWins nothing changes, unless edits were held back', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    try {
+      const { createPeer, store, server } = setup();
+      const peer = createPeer();
+      using _ = peer.client.getQuery({}).subscribe(() => undefined);
+      await settle();
+      peer.link.disconnect();
+
+      const first = peer.client.put(createEmail(1, { subject: 'a' }));
+      const second = peer.client.put(createEmail(1, { subject: 'b' }));
+      const third = peer.client.put(createEmail(2, { subject: 'c' }));
+      const fourth = peer.client.put(createEmail(2, { subject: 'd' }));
+
+      // Held back long enough to become conditional. Only item 2 has changed on the server in the meantime.
+      vi.setSystemTime(Date.now() + 60_000);
+      await server.put(createEmail(2, { subject: 'Server' }));
+      peer.link.connect();
+
+      await Promise.all([first, second]);
+      await expect(third).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+      await expect(fourth).rejects.toMatchObject({ rejection: { reason: 'conflict' } });
+      expect(store.get('1')?.item.subject).toBe('b');
+      expect(store.get('2')?.item.subject).toBe('Server');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('creating an item that already exists is rejected', async () => {
     const { createPeer } = setup({ server: { writePolicy: 'rejectStale' } });
     const peer = createPeer();

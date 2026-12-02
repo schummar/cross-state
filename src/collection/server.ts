@@ -171,7 +171,12 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
 
     case 'put':
     case 'delete':
-      return isMutationId(a) && isVersion(c) && (d === undefined || typeof d === 'boolean');
+      return (
+        isMutationId(a) &&
+        isVersion(c) &&
+        (d === undefined || typeof d === 'boolean') &&
+        (message[5] === undefined || message[5] === null || isMutationId(message[5]))
+      );
 
     default:
       return false;
@@ -220,6 +225,7 @@ interface BackplaneMessage<TCollection extends Collection> {
 type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<TCollection> };
 
 const MAX_TRACKED_CLIENTS = 10_000;
+const MAX_TRACKED_RESULTS = 10_000;
 
 export class ServerCollection<TCollection extends Collection> {
   readonly nodeId: string = randomId();
@@ -237,6 +243,8 @@ export class ServerCollection<TCollection extends Collection> {
   protected writeQueue: Queue = queue();
   /** Last processed mutation per client. Makes resent mutations idempotent. */
   protected mutations: Map<string, number> = new Map();
+  /** What recent changes of clients have led to: the version of the item afterwards, null if it is gone, or that the change was rejected. */
+  protected results: Map<string, number | null | 'rejected'> = new Map();
   protected cancelBackplane?: () => void;
   protected cancelWatch?: () => void;
   protected limits: Required<ServerLimits>;
@@ -983,10 +991,17 @@ export class ServerCollection<TCollection extends Collection> {
     message: CollectionUpMessage & { 0: 'put' | 'delete' },
   ): Promise<void> {
     const { collection, store } = this.options;
-    const [op, mutationId, payload, baseVersion, conditional] = message;
+    const [op, mutationId, payload, baseVersion, conditional, basedOn] = message;
     const [clientId, n] = mutationId;
 
+    /** `version`: What the item is like after this change - null if it does not exist. Later changes of the client can build on that. */
+    const ack = (v: number | null, version: number | null) => {
+      this.remember(mutationId, version);
+      this.send(connection, [['ack', mutationId, v]]);
+    };
+
     const reject = (reason: RejectReason, text?: string) => {
+      this.remember(mutationId, 'rejected');
       this.send(connection, [['reject', mutationId, reason, text]]);
     };
 
@@ -998,10 +1013,25 @@ export class ServerCollection<TCollection extends Collection> {
 
     try {
       // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
-      const writeOptions =
-        this.options.writePolicy === 'rejectStale' || conditional === true
-          ? { ifVersion: baseVersion }
-          : undefined;
+      const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
+      let expected = baseVersion;
+
+      if (checked && basedOn) {
+        // The client has changed the item again before we could confirm its previous change.
+        // So what it has seen is not a version of ours, but the result of that change.
+        const previous = this.results.get(`${basedOn[0]}:${basedOn[1]}`);
+
+        if (previous === 'rejected') {
+          reject('conflict', 'The change that this one builds on was rejected');
+          return;
+        }
+
+        if (previous !== undefined) {
+          expected = previous;
+        }
+      }
+
+      const writeOptions = checked ? { ifVersion: expected } : undefined;
 
       if (op === 'put') {
         let result = collection.schema['~standard'].validate(payload);
@@ -1025,7 +1055,7 @@ export class ServerCollection<TCollection extends Collection> {
         if (old && deepEqual(old.item, item)) {
           // Nothing would change - typically a change that is sent again, because its confirmation got lost.
           // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
-          this.send(connection, [['ack', mutationId, old.v]]);
+          ack(old.v, old.v);
           return;
         }
 
@@ -1036,6 +1066,7 @@ export class ServerCollection<TCollection extends Collection> {
           return;
         }
 
+        this.remember(mutationId, change.seq);
         this.publish(change);
         this.whenApplied(change.seq, () => {
           this.send(connection, [['ack', mutationId, change.seq]]);
@@ -1045,7 +1076,7 @@ export class ServerCollection<TCollection extends Collection> {
         const old = await store.get(id);
 
         if (!old) {
-          this.send(connection, [['ack', mutationId, null]]);
+          ack(null, null);
           return;
         }
 
@@ -1061,6 +1092,8 @@ export class ServerCollection<TCollection extends Collection> {
           return;
         }
 
+        this.remember(mutationId, null);
+
         if (change) {
           this.publish(change);
         }
@@ -1074,6 +1107,18 @@ export class ServerCollection<TCollection extends Collection> {
       reject('error');
     } finally {
       this.trackMutation(mutationId);
+    }
+  }
+
+  /** Remember what a change has led to, so later changes of the same client can build on it before they know its version. */
+  protected remember([clientId, n]: MutationId, result: number | null | 'rejected'): void {
+    this.results.set(`${clientId}:${n}`, result);
+
+    if (this.results.size > MAX_TRACKED_RESULTS) {
+      const oldest = this.results.keys().next();
+      if (!oldest.done) {
+        this.results.delete(oldest.value);
+      }
     }
   }
 
