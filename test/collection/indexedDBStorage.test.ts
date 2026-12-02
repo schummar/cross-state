@@ -1,13 +1,13 @@
 import { createEmail, exampleEmails, settle, setup, sortById, TestStorage } from './fixtures';
 import { ClientStorage } from '@collection/clientStorage';
 import { createIndexedDBStorage } from '@collection/indexedDBStorage';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { describe, expect, test, vi } from 'vite-plus/test';
 
 const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
 
 function createStorage(indexedDB: IDBFactory = new IDBFactory(), name?: string) {
-  return createIndexedDBStorage({ indexedDB, name });
+  return createIndexedDBStorage({ indexedDB, IDBKeyRange, name });
 }
 
 describe('IndexedDB storage', () => {
@@ -50,7 +50,12 @@ describe('IndexedDB storage', () => {
     const indexedDB = new IDBFactory();
     const a = createStorage(indexedDB, 'a');
     const b = createStorage(indexedDB, 'b');
-    const otherStore = createIndexedDBStorage({ indexedDB, name: 'a', storeName: 'other' });
+    const otherStore = createIndexedDBStorage({
+      indexedDB,
+      IDBKeyRange,
+      name: 'a',
+      storeName: 'other',
+    });
 
     await a.setItem('key', 'a');
     await b.setItem('key', 'b');
@@ -148,6 +153,82 @@ describe('IndexedDB storage', () => {
   });
 });
 
+async function storedItems(clientStorage: ClientStorage) {
+  const items = new Map<string, unknown>();
+  await clientStorage.scanItems((key, parse) => {
+    items.set(key, parse());
+  });
+  return items;
+}
+
+describe('reading parts of an IndexedDB storage', () => {
+  async function filled() {
+    const storage = createStorage();
+    await storage.setItems([
+      ...Array.from({ length: 1200 }, (_, index): [string, string] => [
+        `p:item:${String(index).padStart(4, '0')}`,
+        `value ${index}`,
+      ]),
+      ['p:meta', 'meta'],
+      ['other:item:1', 'other'],
+      ['o', 'before the prefix'],
+      ['q', 'after the prefix'],
+    ]);
+    return storage;
+  }
+
+  test('getItems reads the given entries, null for missing ones', async () => {
+    const storage = await filled();
+
+    expect(await storage.getItems(['p:item:0003', 'nope', 'p:meta', 'p:item:1199'])).toEqual([
+      'value 3',
+      null,
+      'meta',
+      'value 1199',
+    ]);
+    expect(await storage.getItems([])).toEqual([]);
+  });
+
+  test('count and listKeys only look at keys with the prefix', async () => {
+    const storage = await filled();
+
+    expect(await storage.count('p:item:')).toBe(1200);
+    expect(await storage.count('p:')).toBe(1201);
+    expect(await storage.count('nothing:')).toBe(0);
+    expect(await storage.listKeys('other:')).toEqual(['other:item:1']);
+    expect(await storage.listKeys('p:item:')).toHaveLength(1200);
+  });
+
+  test('scan hands out all entries with the prefix in chunks', async () => {
+    const storage = await filled();
+    const chunks: [string, string][][] = [];
+
+    for await (const chunk of storage.scan('p:item:', { chunkSize: 500 })) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.map((chunk) => chunk.length)).toEqual([500, 500, 200]);
+    expect(chunks[0]![0]).toEqual(['p:item:0000', 'value 0']);
+    expect(chunks[2]!.at(-1)).toEqual(['p:item:1199', 'value 1199']);
+    expect(new Set(chunks.flat().map(([key]) => key)).size).toBe(1200);
+  });
+
+  test('scan works when the number of entries is a multiple of the chunk size - or zero', async () => {
+    const storage = await filled();
+    const lengths: number[] = [];
+
+    for await (const chunk of storage.scan('p:item:', { chunkSize: 400 })) {
+      lengths.push(chunk.length);
+    }
+
+    for await (const chunk of storage.scan('nothing:')) {
+      lengths.push(chunk.length);
+    }
+
+    expect(lengths).toEqual([400, 400, 400]);
+  });
+});
+
 describe('batched writes of the client storage', () => {
   test('writes that are made in a row end up in one setItems call', async () => {
     const storage = createStorage();
@@ -167,11 +248,12 @@ describe('batched writes of the client storage', () => {
     // Meta data comes last
     expect(setItems.mock.calls[0]![0].at(-1)![0]).toBe('p:meta');
 
-    const state = await clientStorage.load();
-    expect(state.items.size).toBe(99);
-    expect(state.items.has('"5"')).toBe(false);
-    expect(state.items.get('"6"')).toEqual({ item: { id: '6', changed: true }, v: 200 });
-    expect(state.meta).toEqual({ queries: [] });
+    const items = await storedItems(clientStorage);
+    expect(items.size).toBe(99);
+    expect(items.has('"5"')).toBe(false);
+    expect(items.get('"6"')).toEqual({ item: { id: '6', changed: true }, v: 200 });
+    expect(await clientStorage.countItems()).toBe(99);
+    expect((await clientStorage.load()).meta).toEqual({ queries: [] });
   });
 
   test('writes that are made while a batch is being written form the next batch', async () => {
@@ -187,7 +269,7 @@ describe('batched writes of the client storage', () => {
     await clientStorage.whenDone();
 
     expect(setItems.mock.calls.map(([entries]) => entries.length)).toEqual([1, 2]);
-    expect((await clientStorage.load()).items.size).toBe(3);
+    expect((await storedItems(clientStorage)).size).toBe(3);
   });
 
   test('storages without setItems are written entry by entry, later writes win', async () => {
@@ -202,7 +284,7 @@ describe('batched writes of the client storage', () => {
 
     expect(storage.writes).toBe(2);
     expect(Array.from(storage.items.keys())).toEqual(['p:item:"1"']);
-    expect((await clientStorage.load()).items.get('"1"')).toEqual({ item: 'c', v: 3 });
+    expect((await storedItems(clientStorage)).get('"1"')).toEqual({ item: 'c', v: 3 });
   });
 
   test('a failing batch does not stop later ones', async () => {
@@ -218,7 +300,7 @@ describe('batched writes of the client storage', () => {
 
     expect(setItems).toHaveBeenCalledTimes(2);
     expect(error).toHaveBeenCalledTimes(1);
-    expect(Array.from((await clientStorage.load()).items.keys())).toEqual(['"2"']);
+    expect(Array.from((await storedItems(clientStorage)).keys())).toEqual(['"2"']);
     error.mockRestore();
   });
 });
@@ -254,7 +336,9 @@ describe('client collection with IndexedDB storage', () => {
     await peer.client.ready;
 
     const query = peer.client.getQuery({});
-    expect(query.get()).toMatchObject({ status: 'local', isInitialized: true });
+    await vi.waitFor(() =>
+      expect(query.get()).toMatchObject({ status: 'local', isInitialized: true }),
+    );
     expect(query.get().items).toEqual(exampleEmails);
     expect(query.get().items[0]?.modifiedOn).toBeInstanceOf(Date);
     expect(peer.sentOps()).toEqual([]);
@@ -299,7 +383,7 @@ describe('client collection with IndexedDB storage', () => {
     using _ = query.subscribe(() => undefined);
 
     expect(peer.client.pending).toHaveLength(3);
-    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+    await vi.waitFor(() => expect(ids(query.get().items)).toEqual(['1', '3', '4']));
     expect(peer.client.getItem('1')?.subject).toBe('Offline');
 
     peer.link.connect();
@@ -312,6 +396,59 @@ describe('client collection with IndexedDB storage', () => {
     await peer.client.flushStorage();
     const keys = Array.from((await storage.listItems()).keys());
     expect(keys.filter((key) => key.includes(':out:'))).toEqual([]);
+  });
+
+  test('a query only reads what it needs from the database', async () => {
+    const storage = createStorage();
+    const context = setup({
+      initialData: Array.from({ length: 1500 }, (_, index) =>
+        createEmail(index, { userId: String(index % 50) }),
+      ),
+    });
+    const first = await synced(storage, context);
+    first.link.disconnect();
+    first.client.dispose();
+
+    const getItems = vi.spyOn(storage, 'getItems');
+    const scan = vi.spyOn(storage, 'scan');
+    const listItems = vi.spyOn(storage, 'listItems');
+    const itemScans = () => scan.mock.calls.filter(([prefix]) => prefix.endsWith(':item:')).length;
+    const itemReads = () =>
+      getItems.mock.calls.flatMap(([keys]) => keys).filter((key) => key.includes(':item:'));
+
+    // Starting reads no items at all
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 50 });
+    peer.link.disconnect();
+    await peer.client.ready;
+    expect(peer.client.items).toEqual([]);
+    expect(itemScans()).toBe(0);
+    expect(itemReads()).toEqual([]);
+
+    // A filter on the id is a lookup
+    const one = peer.client.getQuery({ id: '17' });
+    await vi.waitFor(() => expect(one.get().items).toHaveLength(1));
+    expect(itemReads()).toEqual(['cross-state:collection:email:item:"17"']);
+    expect(itemScans()).toBe(0);
+
+    // Any other filter walks through the database once, in chunks, and keeps what matches
+    const some = peer.client.getQuery({ userId: '7' });
+    const cancel = some.subscribe(() => undefined);
+    await vi.waitFor(() => expect(some.get().items).toHaveLength(30));
+    expect(itemScans()).toBe(1);
+    expect(peer.client.items.length).toBeLessThanOrEqual(31);
+
+    // When the query comes back after it was dropped from memory, exactly its items are read
+    cancel();
+    await vi.waitFor(() => expect(some.members).toBeUndefined());
+    await vi.waitFor(() => expect(peer.client.items).toEqual([]));
+    getItems.mockClear();
+
+    using _ = some.subscribe(() => undefined);
+    await vi.waitFor(() => expect(some.get().items).toHaveLength(30));
+    expect(itemReads()).toHaveLength(30);
+    expect(getItems).toHaveBeenCalledTimes(1);
+    expect(itemScans()).toBe(1);
+    expect(listItems).not.toHaveBeenCalled();
   });
 
   test('the initial sync of many items is written in a few batches', async () => {

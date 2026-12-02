@@ -225,7 +225,7 @@ const { item, isInitialized, status, isSyncing, error } = useCollectionItemQuery
 
 Results are kept up to date change by change: a change costs one look at the changed item per query, however many items a client holds.
 
-Items of queries that have had no subscriber for a while are dropped from memory, unless another query still needs them. Such a query starts over when it is used again: it is `'pending'` until the server has answered. Items with unconfirmed writes are never dropped.
+Items of queries that have had no subscriber for a while are dropped from memory, unless another query still needs them. Items with unconfirmed writes are never dropped.
 
 ```ts
 createClientCollection({
@@ -235,13 +235,16 @@ createClientCollection({
 });
 ```
 
-With a `storage`, what is dropped from memory stays in storage. It is available again after a reload, but not within the same session.
+What happens when such a query is used again depends on whether there is a `storage`:
+
+- **Without**, it starts over: it is `'pending'` until the server has sent everything again.
+- **With**, its items are still in the storage. They are read back - also while offline - and the server only confirms them and sends what is new. See [Large amounts of data](#large-amounts-of-data).
 
 Other things a client knows without asking the server:
 
 ```ts
 client.getItem('42'); // a single item, if it is known locally
-client.items; // all local items
+client.items; // all items that are in memory right now
 client.pending; // writes that are not confirmed yet
 ```
 
@@ -427,10 +430,12 @@ createClientCollection({
 });
 ```
 
-- Items, sync positions and pending writes **survive a reload**.
-- Queries that were used before show their items **immediately** (`status: 'local'`), also without a connection.
-- After the reload, the client only fetches **what has changed**.
-- Writes that were made offline in an earlier session are sent first.
+- Items and sync positions **survive a reload**. So do pending writes, if you set `persistPending`.
+- Queries that were used before show their items from the storage (`status: 'local'`), also without a connection.
+- When a query is used again - after a reload or after its items were dropped from memory - the client only fetches **what has changed**. The server compares a fingerprint of what the storage had, so nothing outdated survives.
+- With `persistPending`, writes that were made offline in an earlier session are sent first.
+
+Nothing is read ahead: a client starts with its sync positions only, and reads the items of a query from the storage when the query is used for the first time. Until then the query is `'pending'`. `await client.get(filter)` waits for it.
 
 `storage` is anything with `getItem`, `setItem`, `removeItem` and a way to list keys (`keys()`, `length`/`key()` or `listItems()`); methods may be async. `localStorage` works as it is.
 
@@ -450,26 +455,59 @@ createClientCollection({
 ```
 
 - `localStorage` is limited to about 5 MB and blocks the page while it reads and writes. IndexedDB has neither problem.
-- Everything is loaded in one transaction, and changes that arrive together - like the first sync of a big query - are written in one transaction.
+- Changes that arrive together - like the first sync of a big query - are written in one transaction.
+- Reads are as small as they can be, see [Large amounts of data](#large-amounts-of-data).
 - All collections can share one storage. Their `storageKey` keeps them apart.
 
 `createIndexedDBStorage({ name, storeName })` takes the name of the database (default `'cross-state'`) and of the object store in it (default `'collection'`).
 
-A custom storage can get the same batching by offering `setItems(entries)`, where each entry is a key with its new value, or `null` to remove it.
+A custom storage can get the same by offering these optional methods. Without them, the client falls back to `getItem` and listing keys.
+
+| Optional method         | What it does                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------ |
+| `setItems(entries)`     | write many entries at once: each is a key with its new value, or `null` to remove it |
+| `getItems(keys)`        | read the given entries at once, `null` for missing ones                              |
+| `scan(prefix, options)` | iterate over all entries whose key starts with the prefix, in chunks                 |
+| `listKeys(prefix)`      | the keys that start with the prefix, without reading the values                      |
+| `count(prefix)`         | how many keys start with the prefix                                                  |
 
 | Option       | Default                            | Meaning                                                    |
 | ------------ | ---------------------------------- | ---------------------------------------------------------- |
 | `storageKey` | `cross-state:collection:<domain>:` | prefix of all keys                                         |
 | `retention`  | `{ days: 7 }`                      | how long data of queries that are not used anymore is kept |
 
-`await client.ready` resolves when persisted data has been loaded, `await client.flushStorage()` when everything has been written.
+`await client.ready` resolves when the sync positions have been loaded, `await client.flushStorage()` when everything has been written.
+
+### Large amounts of data
+
+A page that shows a lot of data should not keep it in memory after the user has moved on - and should not download it again when they come back. A low `memoryRetention` together with a storage does that:
+
+```ts
+createClientCollection({
+  collection: todos,
+  connection,
+  storage: createIndexedDBStorage(),
+  memoryRetention: { seconds: 30 },
+});
+```
+
+When a query is dropped from memory, nothing is written: its items are in the storage already. When it is used again, the client reads them back in the cheapest way it can:
+
+1. **A query that was dropped in this session** remembers which items it had. Exactly those are read, in one transaction. The list follows what other queries write in the meantime.
+2. **A filter on the id** - `{ id }` or `{ id: { $in: [...] } }` - is a direct lookup.
+3. **If everything that is in the storage is in memory anyway**, nothing is read.
+4. **Otherwise the storage is walked through once**, in chunks: each item is parsed, kept if it matches and discarded if not. That is the case for the first use of a query after a reload. It costs time, but no bandwidth and no server load.
+
+Then the query is revalidated: the server sends what is newer than the newest item the client has, plus a fingerprint of the whole result. Only if the fingerprints differ, the two narrow down what is missing or outdated. A new query that finds some of its items in the storage - left there by other queries - starts the same way instead of downloading everything.
+
+The lists from point 1 are kept in memory, at roughly 50 to 80 bytes per item. They are only kept by the tab that is in charge of the storage; other tabs walk through the storage instead.
 
 ### Several tabs
 
 Tabs of one browser share the storage. To keep them from overwriting each other's data, only one tab writes to it at a time. This is coordinated with the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and needs no setup.
 
-- The first tab is in charge of the storage. All other tabs read it when they start and then work normally - live, with optimistic writes - but nothing they do is persisted.
-- When the tab in charge is closed, another one takes over: it stores its own state and sends pending changes that the closed tab had not got through.
+- The first tab is in charge of the storage. All other tabs read from it and work normally - live, with optimistic writes - but nothing they do is persisted.
+- When the tab in charge is closed, another one takes over: it stores its own state, picks up what the storage has in addition for the queries it shows, and - with `persistPending` - sends pending changes that the closed tab had not got through.
 - A pending change that was made offline in a tab that is not in charge is lost if that tab is closed before it reconnects or takes over. `client.isPersisting` (a store) tells whether a client is the one in charge.
 
 Pass `locks: false` if there only ever is one client per storage.
@@ -705,8 +743,10 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 
 - **No sorting or limits in queries.** Sort and slice on the client.
 - **No partial updates.** `put` replaces the whole item.
-- **A query that was dropped from memory is not restored from storage within the same session.** While offline, it stays empty until the next reload. Raise `memoryRetention` if that matters.
-- **Starting or revalidating a query looks at all local items once.** Changes afterwards are cheap, but a client with hundreds of thousands of items and many short-lived queries will notice.
+- **The first use of a query after a reload walks through the whole storage**, unless it filters by id. Items of other queries are parsed and discarded on the way. There are no indexes for other fields.
+- **A reload is followed by a fingerprint comparison per query.** That costs the server one pass over the ids and versions of the query's items, where a short reconnect would be answered from the changelog.
+- **Starting or revalidating a query looks at all items in memory once.** Changes afterwards are cheap, but a client with hundreds of thousands of items in memory and many short-lived queries will notice.
+- **Items in the storage that no query asks for anymore are only removed when the storage is walked through.**
 - **The server checks every distinct query for every change.** Equal queries of many connections are evaluated once, but different queries are not indexed against each other yet.
 - **A change that is sent again can be reported as a conflict.** Servers recognize a resend if it reaches the same server, or if the item still is what the change made it. If the confirmation got lost, the client reconnects to another server _and_ somebody else has changed the item in between, the resend is rejected with `'conflict'` under `rejectStale` - although it had been applied. The client still ends up with the right state.
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.

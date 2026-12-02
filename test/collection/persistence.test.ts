@@ -44,8 +44,11 @@ describe.each([
     peer.link.disconnect();
     await peer.client.ready;
 
+    // Items are read from the storage when a query is looked at for the first time
     const query = peer.client.getQuery({});
-    expect(query.get()).toMatchObject({ status: 'local', isInitialized: true, isSyncing: false });
+    await vi.waitFor(() =>
+      expect(query.get()).toMatchObject({ status: 'local', isInitialized: true, isSyncing: false }),
+    );
     expect(query.get().items).toEqual(exampleEmails);
     expect(query.get().items[0]?.modifiedOn).toBeInstanceOf(Date);
     expect(await peer.client.get({})).toEqual(exampleEmails);
@@ -61,8 +64,13 @@ describe.each([
     peer.link.disconnect();
     await peer.client.ready;
 
-    expect(peer.client.getQuery({ userId: '1' }).get().status).toBe('local');
+    await vi.waitFor(() =>
+      expect(peer.client.getQuery({ userId: '1' }).get().status).toBe('local'),
+    );
+    await settle();
     expect(peer.client.getQuery({}).get().status).toBe('pending');
+    // What is there for other queries is shown, but not passed off as the whole result
+    expect(ids(peer.client.getQuery({}).get().items)).toEqual(['1', '3']);
   });
 
   test('after a reload, only changes are fetched', async () => {
@@ -77,11 +85,13 @@ describe.each([
 
     const peer = await synced(storage, context);
 
+    // Starts where the storage left off - and has the server compare what the storage had
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], false],
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
     ]);
     expect(peer.receivedOps('update')).toHaveLength(2);
-    expect(peer.receivedOps('remove')).toEqual([['remove', '2', 6]]);
+    expect(peer.sentOps('reconcile')).toHaveLength(1);
+    expect(peer.sentOps('pull')).toEqual([]);
     expect(ids(peer.query.get().items)).toEqual(['1', '3', '4']);
     expect(ids(peer.client.items)).toEqual(['1', '3', '4']);
 
@@ -148,7 +158,7 @@ describe.each([
     using _ = query.subscribe(() => undefined);
 
     expect(peer.client.pending).toHaveLength(4);
-    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+    await vi.waitFor(() => expect(ids(query.get().items)).toEqual(['1', '3', '4']));
     expect(peer.client.getItem('1')?.subject).toBe('Offline 2');
     expect(context.store.get('1')?.item.subject).toBe('Hello 1');
 
@@ -224,11 +234,19 @@ describe.each([
       const peer = context.createPeer(undefined, { storage, retention: { days: 7 } });
       peer.link.disconnect();
       await peer.client.ready;
+
+      // The old query is forgotten. Its items are removed when the storage is walked through the next time.
+      await vi.waitFor(() =>
+        expect(peer.client.getQuery({ userId: '2' }).get().status).toBe('local'),
+      );
+      await settle();
       await peer.client.flushStorage();
 
       expect(ids(peer.client.items)).toEqual(['2']);
-      expect(peer.client.getQuery({ userId: '1' }).get().status).toBe('pending');
-      expect(peer.client.getQuery({ userId: '2' }).get().status).toBe('local');
+      expect(peer.client.getQuery({ userId: '1' }).get()).toMatchObject({
+        status: 'pending',
+        items: [],
+      });
       expect(Array.from(storage.items.keys()).filter((key) => key.includes(':item:'))).toEqual([
         'cross-state:collection:email:item:"2"',
       ]);
@@ -393,7 +411,7 @@ describe('storage failures', () => {
     const peer = context.createPeer(undefined, { storage, persistPending: true });
     peer.link.disconnect();
 
-    expect(ids(peer.client.items)).toEqual(['2', '3']);
+    expect(ids(peer.client.getQuery({}).get().items)).toEqual(['2', '3']);
     peer.link.connect();
     expect(ids(await peer.client.get({}))).toEqual(['1', '2', '3']);
     error.mockRestore();

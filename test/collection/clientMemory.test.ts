@@ -292,29 +292,179 @@ describe('freeing memory with persistence', () => {
       .map((key) => key.split(':item:')[1] ?? '')
       .sort((a, b) => a.localeCompare(b));
 
+  /** Counts what is read from the storage: single items, and walks through everything. */
+  function watchReads(storage: TestStorage) {
+    const getItem = vi.spyOn(storage, 'getItem');
+    const keys = vi.spyOn(storage, 'keys');
+
+    return {
+      get items() {
+        return getItem.mock.calls
+          .map(([key]) => key)
+          .filter((key) => key.includes(':item:'))
+          .map((key) => key.split(':item:')[1] ?? '')
+          .sort((a, b) => a.localeCompare(b));
+      },
+      /** Listing the keys is how this storage is walked through - and how its entries are counted */
+      get listings() {
+        return keys.mock.calls.length;
+      },
+      clear() {
+        getItem.mockClear();
+        keys.mockClear();
+      },
+    };
+  }
+
   async function released(context: ReturnType<typeof setup>, storage: TestStorage, query = {}) {
     const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
     const cancel = peer.client.getQuery(query).subscribe(() => undefined);
     await tick();
     cancel();
+    await peer.client.flushStorage();
+    storage.writes = 0;
     await tick(1100);
     await peer.client.flushStorage();
     return peer;
   }
 
-  test('what is dropped from memory stays in storage', async () => {
+  test('what is dropped from memory stays in storage - without being written again', async () => {
     const storage = new TestStorage();
     const context = setup();
     const peer = await released(context, storage);
 
     expect(peer.client.items).toEqual([]);
     expect(itemKeys(storage)).toEqual(['"1"', '"2"', '"3"']);
+    // Only the positions are written, however many items there are
+    expect(storage.writes).toBe(1);
     expect(JSON.parse(storage.items.get('cross-state:collection:email:meta')!).queries).toEqual([
-      { query: {}, cursor: context.server.cursor, lastActive: expect.any(Number), released: true },
+      { query: {}, cursor: context.server.cursor, lastActive: expect.any(Number) },
     ]);
   });
 
-  test('after a reload, a dropped query is available from storage and catches up', async () => {
+  test('releasing many items writes a single entry', async () => {
+    const storage = new TestStorage();
+    const context = setup({
+      initialData: Array.from({ length: 2000 }, (_, index) => createEmail(index)),
+    });
+    const peer = await released(context, storage);
+
+    expect(peer.client.items).toEqual([]);
+    expect(itemKeys(storage)).toHaveLength(2000);
+    expect(storage.writes).toBe(1);
+  });
+
+  test('a dropped query that is used again reads exactly its items from the storage', async () => {
+    const storage = new TestStorage();
+    const context = setup({
+      initialData: [
+        ...exampleEmails,
+        ...Array.from({ length: 50 }, (_, index) => createEmail(100 + index, { userId: '9' })),
+      ],
+    });
+
+    // Everything is in the storage, but only { userId: '1' } is dropped from memory
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    const all = peer.client.getQuery({});
+    const mine = peer.client.getQuery({ userId: '1' });
+    const cancelAll = all.subscribe(() => undefined);
+    const cancelMine = mine.subscribe(() => undefined);
+    await tick();
+    cancelAll();
+    cancelMine();
+    await tick(1100);
+    expect(peer.client.items).toEqual([]);
+
+    const reads = watchReads(storage);
+    peer.clear();
+    using _ = mine.subscribe(() => undefined);
+    await tick();
+
+    expect(reads.items).toEqual(['"1"', '"3"']);
+    expect(reads.listings).toBe(0);
+    expect(ids(mine.get().items)).toEqual(['1', '3']);
+    expect(mine.get().status).toBe('synced');
+
+    // The server only had to confirm: It continues from where the query was, and compares fingerprints
+    expect(peer.sentOps('enable')).toEqual([
+      ['enable', expect.any(String), { userId: '1' }, context.server.cursor, true],
+    ]);
+    expect(peer.receivedOps('update')).toEqual([]);
+    expect(peer.sentOps('reconcile')).toEqual([]);
+  });
+
+  test('a dropped query is available from the storage while offline', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const peer = await released(context, storage);
+    peer.link.disconnect();
+
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+
+    expect(query.get()).toMatchObject({ status: 'local', isInitialized: true, isSyncing: false });
+    expect(ids(query.get().items)).toEqual(['1', '2', '3']);
+    expect(await peer.client.get({})).toHaveLength(3);
+  });
+
+  test('what has changed on the server in the meantime is found when a dropped query comes back', async () => {
+    const storage = new TestStorage();
+    const context = setup({ server: { changelogSize: 0 } });
+    const peer = await released(context, storage);
+
+    await context.server.delete('2');
+    await context.server.put(createEmail(1, { subject: 'Updated' }));
+    await context.server.put(createEmail(4));
+    peer.clear();
+
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await tick();
+
+    expect(query.get().status).toBe('synced');
+    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+    expect(peer.client.getItem('1')?.subject).toBe('Updated');
+    // Only what is new is transferred
+    expect(peer.receivedOps('update')).toHaveLength(2);
+
+    await peer.client.flushStorage();
+    expect(itemKeys(storage)).toEqual(['"1"', '"3"', '"4"']);
+  });
+
+  test('the list of a dropped query follows what other queries write', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    const all = peer.client.getQuery({});
+    const mine = peer.client.getQuery({ userId: '1' });
+    using _mine = mine.subscribe(() => undefined);
+    const cancelAll = all.subscribe(() => undefined);
+    await tick();
+    cancelAll();
+    await tick(1100);
+    expect(ids(peer.client.items)).toEqual(['1', '3']);
+
+    // While {} is dropped, items come and go through the other query
+    await context.server.put(createEmail(4, { userId: '1' }));
+    await context.server.delete('3');
+    await tick();
+    await peer.client.flushStorage();
+
+    const reads = watchReads(storage);
+    peer.clear();
+    using _all = all.subscribe(() => undefined);
+    await tick();
+
+    // Item 2 is read, items 1 and 4 are in memory, item 3 is known to be gone. Nothing has to be sent again.
+    expect(reads.items).toEqual(['"2"']);
+    expect(reads.listings).toBe(0);
+    expect(ids(all.get().items)).toEqual(['1', '2', '4']);
+    expect(peer.receivedOps('update')).toEqual([]);
+    expect(peer.sentOps('reconcile')).toEqual([]);
+    expect(all.get().status).toBe('synced');
+  });
+
+  test('after a reload, a query reads the storage when it is used and catches up', async () => {
     const storage = new TestStorage();
     const context = setup();
     const first = await released(context, storage);
@@ -327,6 +477,10 @@ describe('freeing memory with persistence', () => {
 
     const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
     peer.link.disconnect();
+
+    // Nothing is in memory until a query asks for it
+    expect(peer.client.items).toEqual([]);
+
     const query = peer.client.getQuery({});
     using _ = query.subscribe(() => undefined);
 
@@ -338,66 +492,118 @@ describe('freeing memory with persistence', () => {
     await tick();
 
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], false],
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
     ]);
     expect(query.get().status).toBe('synced');
     expect(ids(query.get().items)).toEqual(['1', '3', '4']);
     expect(peer.client.getItem('1')?.subject).toBe('Updated');
   });
 
-  test('once a dropped query is in sync again, the next reload is cheap again', async () => {
+  test('after a reload, only the items of the queries that are used are in memory', async () => {
     const storage = new TestStorage();
     const context = setup();
     const first = await released(context, storage);
     first.client.dispose();
 
-    const second = context.createPeer(undefined, { storage, memoryRetention: 1000 });
-    using _ = second.client.getQuery({}).subscribe(() => undefined);
-    await tick();
-    await second.client.flushStorage();
-    expect(JSON.parse(storage.items.get('cross-state:collection:email:meta')!).queries).toEqual([
-      { query: {}, cursor: context.server.cursor, lastActive: expect.any(Number) },
-    ]);
-    expect(storage.items.get('cross-state:collection:email:item:"1"')).not.toContain('orphan');
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    peer.link.disconnect();
+    const query = peer.client.getQuery({ userId: '2' });
+    using _ = query.subscribe(() => undefined);
 
-    const third = context.createPeer(undefined, { storage, memoryRetention: 1000 });
-    const query = third.client.getQuery({});
-    using __ = query.subscribe(() => undefined);
-    await tick();
-
-    expect(third.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, context.server.cursor, false],
-    ]);
-    expect(third.receivedOps('update')).toEqual([]);
-    expect(query.get().status).toBe('synced');
+    expect(ids(query.get().items)).toEqual(['2']);
+    expect(ids(peer.client.items)).toEqual(['2']);
   });
 
-  test('a dropped query that is used again in the same session is persisted normally again', async () => {
+  test('a filter on the id is answered by looking up just those items', async () => {
+    const storage = new TestStorage();
+    const context = setup({
+      initialData: Array.from({ length: 200 }, (_, index) => createEmail(index)),
+    });
+    const first = await released(context, storage);
+    first.client.dispose();
+
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    peer.link.disconnect();
+    const reads = watchReads(storage);
+
+    expect(peer.client.getQuery({ id: '17' }).get().items).toEqual([createEmail(17)]);
+    expect(reads.items).toEqual(['"17"']);
+
+    reads.clear();
+    expect(ids(peer.client.getQuery({ id: { $in: ['3', '4', 'nope'] } }).get().items)).toEqual([
+      '3',
+      '4',
+    ]);
+    expect(reads.items).toEqual(['"3"', '"4"', '"nope"']);
+
+    reads.clear();
+    expect(peer.client.getQuery({ id: { $eq: '5' }, userId: 'somebody else' }).get().items).toEqual(
+      [],
+    );
+    expect(reads.items).toEqual(['"5"']);
+    expect(reads.listings).toBe(0);
+  });
+
+  test('if everything that is in the storage is in memory, it is not read again', async () => {
     const storage = new TestStorage();
     const context = setup();
-    const peer = await released(context, storage);
-
-    await context.server.delete('2');
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await tick();
     await peer.client.flushStorage();
 
-    expect(ids(peer.client.items)).toEqual(['1', '3']);
-    expect(JSON.parse(storage.items.get('cross-state:collection:email:meta')!).queries).toEqual([
-      { query: {}, cursor: context.server.cursor, lastActive: expect.any(Number) },
-    ]);
-    expect(storage.items.get('cross-state:collection:email:item:"1"')).not.toContain('orphan');
-
-    // What was left behind and is gone on the server, is found after the next reload
-    const next = context.createPeer(undefined, { storage, memoryRetention: 1000 });
-    const query = next.client.getQuery({});
-    using __ = query.subscribe(() => undefined);
+    const reads = watchReads(storage);
+    using __ = peer.client.getQuery({ userId: '1' }).subscribe(() => undefined);
     await tick();
 
+    // The entries are counted, but none is read
+    expect(reads.listings).toBe(1);
+    expect(reads.items).toEqual([]);
+    expect(ids(peer.client.getQuery({ userId: '1' }).get().items)).toEqual(['1', '3']);
+  });
+
+  test('otherwise the storage is walked through once, and only what matches is kept', async () => {
+    const storage = new TestStorage();
+    const context = setup({
+      initialData: Array.from({ length: 1200 }, (_, index) =>
+        createEmail(index, { userId: String(index % 100) }),
+      ),
+    });
+    const first = await released(context, storage);
+    first.client.dispose();
+
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    peer.link.disconnect();
+    const reads = watchReads(storage);
+    const query = peer.client.getQuery({ userId: '7' });
+
+    expect(query.get().items).toHaveLength(12);
+    expect(peer.client.items).toHaveLength(12);
+    // Once for counting, once for walking through
+    expect(reads.listings).toBe(2);
+    expect(reads.items).toHaveLength(1200);
+  });
+
+  test('a new query that finds some of its items locally only asks the server for the rest', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const first = await released(context, storage, { userId: '1' });
+    first.client.dispose();
+    await context.server.put(createEmail(4, { userId: '2' }));
+
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await tick();
+
+    // It starts at the latest item it has, and lets the server compare what it could not know
+    expect(peer.sentOps('enable')).toEqual([
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
+    ]);
+    expect(peer.sentOps('pull')).toEqual([['pull', expect.any(String), ['2']]]);
+    expect(peer.receivedOps('update').map((message: any) => message[1].id)).toEqual(['4', '2']);
     expect(query.get().status).toBe('synced');
-    expect(ids(query.get().items)).toEqual(['1', '3']);
-    await next.client.flushStorage();
-    expect(itemKeys(storage)).toEqual(['"1"', '"3"']);
+    expect(ids(query.get().items)).toEqual(['1', '2', '3', '4']);
   });
 
   test('items that were left behind do not sneak into other queries as up to date', async () => {
@@ -418,18 +624,40 @@ describe('freeing memory with persistence', () => {
     expect(ids(all.get().items)).toEqual(['1', '2']);
     cancel();
     await peer.client.flushStorage();
+    expect(itemKeys(storage)).toEqual(['"1"', '"2"']);
     peer.client.dispose();
 
-    // After a reload, item 3 comes back from storage. The query must not claim to be complete without asking.
     const next = context.createPeer(undefined, { storage, memoryRetention: 60_000 });
     const query = next.client.getQuery({});
     using _ = query.subscribe(() => undefined);
     await tick();
 
-    expect(next.sentOps('enable')[0]?.[3]).toBe(null);
     expect(query.get().status).toBe('synced');
     expect(ids(query.get().items)).toEqual(['1', '2']);
     expect(next.client.getItem('3')).toBe(undefined);
+  });
+
+  test('a stale item in the storage is not shown in a query that knows better', async () => {
+    const storage = new TestStorage();
+    const context = setup();
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
+    const all = peer.client.getQuery({});
+    using _ = all.subscribe(() => undefined);
+    await tick();
+    await peer.client.flushStorage();
+
+    // Somebody puts an outdated copy back into the storage, e.g. a tab that was in charge before
+    storage.items.set(
+      'cross-state:collection:email:item:"9"',
+      JSON.stringify({ item: createEmail(9, { userId: '1' }), v: 2 }),
+    );
+
+    const mine = peer.client.getQuery({ userId: '1' });
+    expect(ids(mine.get().items)).toEqual(['1', '3']);
+    expect(ids(all.get().items)).toEqual(['1', '2', '3']);
+
+    await peer.client.flushStorage();
+    expect(itemKeys(storage)).toEqual(['"1"', '"2"', '"3"']);
   });
 
   test('items that were left behind before the server started over are discarded', async () => {
@@ -440,27 +668,26 @@ describe('freeing memory with persistence', () => {
 
     // A new server with other data - and versions that mean something else
     const other = setup({
-      initialData: [createEmail(1, { subject: 'New world' }), createEmail(7)],
+      initialData: [createEmail(7), createEmail(8, { userId: '2' })],
     });
     peer.link.options.accept = (connection) => other.server.connect(connection);
     peer.link.connect();
-    const cancel = peer.client.getQuery({}).subscribe(() => undefined);
+    const cancel = peer.client.getQuery({ userId: '2' }).subscribe(() => undefined);
     await tick();
-    expect(ids(peer.client.items)).toEqual(['1', '7']);
+    expect(ids(peer.client.items)).toEqual(['8']);
     cancel();
     await peer.client.flushStorage();
+    // Items 1 and 3 of the old server are gone, although no query has looked at them
+    expect(itemKeys(storage)).toEqual(['"8"']);
     peer.client.dispose();
 
     const next = other.createPeer(undefined, { storage, memoryRetention: 60_000 });
     next.link.disconnect();
 
-    expect(ids(next.client.items)).toEqual(['1', '7']);
-    expect(next.client.getItem('1')?.subject).toBe('New world');
-    await next.client.flushStorage();
-    expect(itemKeys(storage)).toEqual(['"1"', '"7"']);
+    expect(ids(next.client.getQuery({}).get().items)).toEqual(['8']);
   });
 
-  test('after a reload, restored queries are not dropped before the app had a chance to use them', async () => {
+  test('after a reload, queries are not dropped before the app had a chance to use them', async () => {
     vi.setSystemTime(new Date('2026-01-01'));
     const storage = new TestStorage();
     const context = setup();
@@ -475,13 +702,40 @@ describe('freeing memory with persistence', () => {
     vi.setSystemTime(new Date('2026-01-02'));
     const peer = context.createPeer(undefined, { storage, memoryRetention: 1000 });
     peer.link.disconnect();
-    await tick(500);
+    await tick(5000);
 
     expect(peer.client.getQuery({}).get()).toMatchObject({ status: 'local' });
     expect(peer.client.items).toEqual(exampleEmails);
 
-    await tick(600);
+    await tick(900);
+    expect(peer.client.items).toEqual(exampleEmails);
+
+    await tick(200);
     expect(peer.client.items).toEqual([]);
+  });
+
+  test('with an asynchronous storage, items show up as soon as they are read', async () => {
+    const storage = new TestStorage(5);
+    const context = setup();
+    const first = context.createPeer(undefined, { storage, memoryRetention: 60_000 });
+    const cancel = first.client.getQuery({}).subscribe(() => undefined);
+    await tick(100);
+    cancel();
+    await tick(100);
+    first.client.dispose();
+
+    const peer = context.createPeer(undefined, { storage, memoryRetention: 60_000 });
+    peer.link.disconnect();
+    await tick(100);
+
+    const query = peer.client.getQuery({});
+    const states: string[] = [];
+    using _ = query.subscribe((state) => states.push(`${state.status}:${state.items.length}`));
+    expect(states).toEqual(['pending:0']);
+
+    await tick(100);
+    expect(states.at(-1)).toBe('local:3');
+    expect(await peer.client.get({})).toEqual(exampleEmails);
   });
 });
 
@@ -507,13 +761,19 @@ describe('convergence while memory is freed all the time', () => {
       server: { changelogSize: 1 + int(6) },
     });
 
-    const actors = Array.from({ length: 3 }, (_, index) => ({
-      peer: context.createPeer(undefined, {
+    // One client without storage, one with a synchronous and one with an asynchronous storage
+    const actors = Array.from({ length: 3 }, (_, index) => {
+      const options = {
         memoryRetention: 1 + int(8),
-        ...(index === 0 ? { storage: new TestStorage() } : {}),
-      }),
-      subscriptions: new Map<number, () => void>(),
-    }));
+        ...(index === 0 ? {} : { storage: new TestStorage(index === 1 ? undefined : 1) }),
+      };
+
+      return {
+        options,
+        peer: context.createPeer(undefined, options),
+        subscriptions: new Map<number, () => void>(),
+      };
+    });
 
     for (let step = 0; step < 150; step++) {
       const actor = actors[int(actors.length)]!;
@@ -532,6 +792,21 @@ describe('convergence while memory is freed all the time', () => {
           actor.peer.link.disconnect();
         } else {
           actor.peer.link.connect();
+        }
+      } else if (action < 65) {
+        // Reload: A new client on top of the same storage, with the same queries
+        if (actor.options.storage) {
+          await actor.peer.client.flushStorage();
+          actor.peer.link.disconnect();
+          actor.peer.client.dispose();
+          actor.peer = context.createPeer(undefined, actor.options);
+
+          for (const index of actor.subscriptions.keys()) {
+            actor.subscriptions.set(
+              index,
+              actor.peer.client.getQuery(queries[index]!).subscribe(() => undefined),
+            );
+          }
         }
       } else if (action < 95) {
         const index = int(queries.length);

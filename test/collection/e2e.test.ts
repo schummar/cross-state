@@ -324,8 +324,6 @@ describe('end to end via WebSocket', () => {
     second.connection.onMessage('privateEmail', (message) => received.push(message[0]));
     const query = watch(second.emails);
     await second.emails.ready;
-
-    expect(ids(query.get().items)).toEqual(['1', '3']);
     await synced(query);
 
     expect(ids(query.get().items)).toEqual(['1', '3', '4']);

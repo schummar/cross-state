@@ -4,7 +4,7 @@ import {
   type StoredItem,
   type StoredMeta,
   type StoredMutation,
-  type StoredQuery,
+  type StoredState,
 } from '@collection/clientStorage';
 import type { Collection } from '@collection/collection';
 import { type ClientConnection } from '@collection/connection';
@@ -93,7 +93,8 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    */
   retention?: Duration;
   /** How long the items of queries that are not used anymore are kept in memory.
-   * After that, a query starts over when it is used again. Set to `Infinity` to keep everything for the lifetime of the client.
+   * When such a query is used again, its items are read from the storage and revalidated with the server - or fetched again, if there is no storage.
+   * Set to `Infinity` to keep everything for the lifetime of the client.
    * @default { minutes: 5 }
    */
   memoryRetention?: Duration;
@@ -132,21 +133,12 @@ interface BaseRecord<TCollection extends Collection> {
   v: number;
   /** Position among all items. Items keep it for as long as they exist. */
   order: number;
-  /** The stored copy is marked as left behind, see `StoredOrphan`. */
-  orphan?: boolean;
+  /** Whether the item is in the storage - as far as this client knows. */
+  stored?: boolean;
 }
 
-/**
- * An item that was dropped from memory, but is still in storage: Nothing keeps it up to date anymore.
- * It carries the epoch its version belongs to, since it misses when versions are reset.
- */
-interface StoredOrphan extends StoredItem {
-  orphan?: string;
-}
-
-/** A query whose items were dropped from memory. Its position is still valid for what is in storage. */
-interface StoredReleasedQuery extends StoredQuery {
-  released?: boolean;
+function then<T, S>(value: T | Promise<T>, next: (value: T) => S | Promise<S>): S | Promise<S> {
+  return isPromise(value) ? value.then(next) : next(value);
 }
 
 interface PendingMutation<TCollection extends Collection> extends StoredMutation {
@@ -171,8 +163,22 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   members?: Set<string>;
   /** Since when the query has no subscribers. Decides when its items are dropped from memory. */
   idleSince: number = Date.now();
-  /** Items of the query were left behind in storage, when they were dropped from memory. */
-  released = false;
+  /** Whether the storage has been asked for the items of the query. Without a storage there is nothing to ask. */
+  loaded = false;
+  loading = false;
+  /** Start to sync as soon as the items have been read from the storage */
+  enableAfterLoad?: { verify: boolean };
+  /** The items in memory have been confirmed by the server at the position of the cursor - and kept up to date since. */
+  verified = false;
+  /** The items came from the storage: The next sync has to compare them with the server. */
+  needsVerify = false;
+  /**
+   * Keys of the items of the query that are in the storage, while they are not in memory.
+   * Lets the query come back by reading just those. Only kept by the client that writes to the storage.
+   */
+  idList?: Set<string>;
+  /** Items were added from the storage while the query was being synced: The result of that sync does not cover them. */
+  verifyAgain = false;
 
   constructor(
     public readonly client: ClientCollection<TCollection>,
@@ -238,8 +244,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   protected memoryRetention: number;
   protected releaseTimer?: ReturnType<typeof setTimeout>;
   protected disposed = false;
-  /** What is persisted for queries whose items were dropped from memory */
-  protected releasedQueries: Map<string, StoredReleasedQuery> = new Map();
+  /** The epoch that the versions of the stored items belong to */
+  protected storageEpoch?: string;
 
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
@@ -303,7 +309,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           (state) => this.load(state),
           (error) => {
             console.error(`[${collection.domain}] Failed to load persisted state:`, error);
-            this.load({ items: new Map(), mutations: [], meta: null, isCorrupt: false });
+            this.load({ mutations: [], meta: null });
           },
         );
       } else {
@@ -337,7 +343,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   // Public API
   ///////////////////////////////////////////////////////////////////////////////
 
-  /** All locally known items, including optimistic changes. */
+  /** All items that are currently in memory, including optimistic changes. Items that are only in the storage are not included. */
   get items(): GetParam<TCollection, 'item'>[] {
     return Array.from(this.values());
   }
@@ -458,11 +464,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     query: GetParam<TCollection, 'query'>,
   ): CollQuery<TCollection> {
     const collQuery = new CollQuery(this, key, query);
+    collQuery.loaded = !this.storage;
 
     collQuery.addEffect(() => {
       collQuery.lastActive = Date.now();
       // Subscribers are about to read the state anyway. Notifying them while they are still subscribing would be too early.
       this.enable(collQuery, false, true);
+
+      if (!collQuery.loaded && !collQuery.loading) {
+        // Not connected: Still show what the storage has
+        this.ensureLoaded(collQuery);
+      }
 
       return () => {
         this.disable(collQuery);
@@ -486,6 +498,47 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
+    if (!this.ensureLoaded(collQuery)) {
+      // Continues when the storage has answered
+      collQuery.enableAfterLoad = { verify: verify || !!collQuery.enableAfterLoad?.verify };
+      return;
+    }
+
+    let { cursor } = collQuery;
+    verify ||= collQuery.needsVerify;
+
+    if (!cursor && this.epoch !== undefined) {
+      // Nothing is known about the query as a whole, but maybe about some of its items.
+      // Unless the server knows that we have them, we start from the latest of them and let the server compare the rest.
+      const live = Array.from(this.wire.values()).filter(
+        (other) => other !== collQuery && other.status === 'synced',
+      );
+      let latest = -1;
+
+      for (const entry of this.entries(collQuery)) {
+        if (entry.v > latest && !live.some((other) => matchesUntyped(entry.item, other.query))) {
+          latest = entry.v;
+        }
+      }
+
+      if (latest >= 0) {
+        cursor = [this.epoch, latest];
+        verify = true;
+      }
+    }
+
+    if (cursor && collQuery.needsVerify) {
+      // Items might have arrived through other queries since. They don't have to be sent again:
+      // The server compares fingerprints anyway, so it is safe to start at the latest item that we have.
+      let latest = cursor[1];
+
+      for (const entry of this.entries(collQuery)) {
+        latest = Math.max(latest, entry.v);
+      }
+
+      cursor = [cursor[0], latest];
+    }
+
     const messages: CollectionUpMessage[] = [];
 
     if (collQuery.wireKey) {
@@ -498,7 +551,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     collQuery.error = undefined;
     this.wire.set(collQuery.wireKey, collQuery);
 
-    messages.push(['enable', collQuery.wireKey, collQuery.query, collQuery.cursor, verify]);
+    messages.push(['enable', collQuery.wireKey, collQuery.query, cursor, verify]);
     this.send(messages);
     collQuery.refresh(silent);
   }
@@ -571,7 +624,13 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     collQuery.status = 'synced';
     collQuery.isSyncing = false;
     collQuery.lastActive = Date.now();
-    this.adopt(collQuery);
+    collQuery.verified = true;
+    collQuery.needsVerify = false;
+
+    if (collQuery.verifyAgain) {
+      collQuery.verifyAgain = false;
+      collQuery.needsVerify = true;
+    }
 
     if (!Array.from(this.wire.values()).some((other) => other.isSyncing)) {
       this.tombstones.clear();
@@ -579,6 +638,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.persistMeta();
     this.touch(collQuery);
+
+    if (collQuery.needsVerify && collQuery.isActive()) {
+      this.enable(collQuery, true);
+    }
   }
 
   /** Server confirmed entries of all items that match the query */
@@ -657,6 +720,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
         if (this.epoch !== epoch) {
           this.epoch = epoch;
+
+          if (this.storage?.writable) {
+            this.storageEpoch = epoch;
+          }
+
           this.persistMeta();
         }
         break;
@@ -797,17 +865,24 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     for (const [key, record] of this.base) {
       record.v = UNKNOWN_VERSION;
-      record.orphan = undefined;
+      record.stored = this.storage?.writable;
       this.storage?.setItem(key, { item: record.item, v: record.v });
     }
 
     for (const collQuery of this.queries.values()) {
       collQuery.cursor = null;
-      collQuery.released = false;
+      collQuery.verified = false;
+      collQuery.needsVerify = false;
+      collQuery.idList = undefined;
     }
 
-    // What was left behind in storage belongs to the old epoch. It is discarded when it is loaded.
-    this.releasedQueries.clear();
+    if (this.storage?.writable) {
+      // What else is in the storage belongs to the old epoch
+      void then(
+        this.storage.clearItems((key) => this.base.has(key)),
+        () => undefined,
+      );
+    }
   }
 
   protected applyUpdate(item: GetParam<TCollection, 'item'>, v: number): void {
@@ -819,9 +894,15 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    this.base.set(key, { item, v, order: current?.order ?? this.nextOrder++ });
+    this.base.set(key, {
+      item,
+      v,
+      order: current?.order ?? this.nextOrder++,
+      stored: this.storage?.writable,
+    });
     this.tombstones.delete(key);
     this.storage?.setItem(key, { item, v });
+    this.noteStored(key, item);
     this.changed(key);
   }
 
@@ -840,12 +921,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       this.tombstones.set(key, Math.max(tombstone, this.tombstones.get(key) ?? 0));
     }
 
+    if (current || this.isListed(key)) {
+      // Also if we don't have it in memory: It might be in the storage
+      this.storage?.setItem(key, undefined);
+      this.noteStored(key, undefined);
+    }
+
     if (!current) {
       return;
     }
 
     this.base.delete(key);
-    this.storage?.setItem(key, undefined);
     this.changed(key);
   }
 
@@ -1044,6 +1130,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** From now on, the result of the query is kept up to date with every change. */
   protected track(collQuery: CollQuery<TCollection>): Set<string> {
     if (!collQuery.members) {
+      // Whoever looks at a query, wants to see what the storage has for it
+      this.ensureLoaded(collQuery);
+
       const members = (collQuery.members = new Set<string>());
 
       const add = (key: string) => {
@@ -1123,9 +1212,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   /**
-   * Forget queries that have not been used for a while - and with them all items that no other query needs.
-   * Such a query starts over when it is used again.
-   * What is in storage stays there: After a reload, the query is available from storage again.
+   * Forget the items of queries that have not been used for a while - as far as no other query needs them.
+   * With a storage, the items stay there and the query keeps its position: When it is used again, it reads its items from the storage and has them revalidated by the server.
+   * Without a storage, the query starts over.
    */
   protected release(): void {
     const now = Date.now();
@@ -1134,25 +1223,33 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     for (const collQuery of this.queries.values()) {
       if (
         collQuery.isActive() ||
+        collQuery.loading ||
         collQuery.idleSince + this.memoryRetention > now ||
         (collQuery.status === 'pending' && !collQuery.members)
       ) {
         continue;
       }
 
-      if (this.storage && collQuery.cursor !== null) {
-        this.releasedQueries.set(collQuery.key, {
-          query: collQuery.query,
-          cursor: collQuery.cursor,
-          lastActive: collQuery.lastActive,
-          released: true,
-        });
+      if (this.storage) {
+        if (this.storage.writable && collQuery.loaded) {
+          // Remember which items to read when the query comes back. Kept up to date by `noteStored`.
+          collQuery.idList = new Set();
+
+          for (const key of this.track(collQuery)) {
+            if (this.base.get(key)?.stored) {
+              collQuery.idList.add(key);
+            }
+          }
+        }
+
+        collQuery.loaded = false;
+      } else {
+        collQuery.cursor = null;
       }
 
-      collQuery.cursor = null;
       collQuery.status = 'pending';
       collQuery.error = undefined;
-      collQuery.released = false;
+      collQuery.verified = false;
       collQuery.members = undefined;
       collQuery.invalidate();
       released = true;
@@ -1161,19 +1258,16 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     if (released) {
       // Queries that still have something to show - or are about to
       const retained = Array.from(this.queries.values())
-        .filter((collQuery) => collQuery.isActive() || collQuery.status !== 'pending')
+        .filter(
+          (collQuery) =>
+            collQuery.isActive() || collQuery.status !== 'pending' || collQuery.loading,
+        )
         .map((collQuery) => this.track(collQuery));
 
-      for (const [key, record] of this.base) {
-        if (this.overlay.has(key) || retained.some((members) => members.has(key))) {
-          continue;
-        }
-
-        this.base.delete(key);
-
-        if (this.storage && !record.orphan) {
-          const orphan: StoredOrphan = { item: record.item, v: record.v, orphan: this.epoch ?? '' };
-          this.storage.setItem(key, orphan);
+      for (const key of Array.from(this.base.keys())) {
+        if (!this.overlay.has(key) && !retained.some((members) => members.has(key))) {
+          // Nothing is written: The stored copy stays as it is
+          this.base.delete(key);
         }
       }
 
@@ -1183,28 +1277,280 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.scheduleRelease();
   }
 
-  /** A query is in sync with the server again. So is everything it has in memory - including what had been left behind in storage. */
-  protected adopt(collQuery: CollQuery<TCollection>): void {
-    this.releasedQueries.delete(collQuery.key);
-    collQuery.released = false;
-
-    if (!this.storage) {
-      return;
-    }
-
-    for (const key of this.track(collQuery)) {
-      const record = this.base.get(key);
-
-      if (record?.orphan) {
-        record.orphan = undefined;
-        this.storage.setItem(key, { item: record.item, v: record.v });
-      }
-    }
-  }
-
   ///////////////////////////////////////////////////////////////////////////////
   // Persistence
   ///////////////////////////////////////////////////////////////////////////////
+
+  /**
+   * Makes sure that the storage has been asked for the items of a query.
+   * @returns whether that is done. If not, it is on its way.
+   */
+  protected ensureLoaded(collQuery: CollQuery<TCollection>): boolean {
+    if (collQuery.loaded || !this.storage) {
+      return true;
+    }
+
+    if (!this.loaded || collQuery.loading) {
+      return false;
+    }
+
+    collQuery.loading = true;
+
+    const finish = () => {
+      collQuery.loading = false;
+
+      if (this.disposed) {
+        return;
+      }
+
+      collQuery.loaded = true;
+      collQuery.idList = undefined;
+      collQuery.idleSince = Date.now();
+
+      if (collQuery.cursor !== null) {
+        // What the storage has, was complete at the position of the cursor. Whether it still is, has to be checked.
+        collQuery.needsVerify = true;
+
+        if (collQuery.status === 'pending') {
+          collQuery.status = 'local';
+        }
+      }
+
+      const { enableAfterLoad } = collQuery;
+      collQuery.enableAfterLoad = undefined;
+
+      if (enableAfterLoad && collQuery.isActive()) {
+        this.enable(collQuery, enableAfterLoad.verify, true);
+      }
+
+      this.touch(collQuery);
+      this.scheduleRelease();
+    };
+
+    let result;
+
+    try {
+      result = this.loadFromStorage([collQuery]);
+    } catch (error) {
+      console.error(`[${this.options.collection.domain}] Failed to read from storage:`, error);
+    }
+
+    if (isPromise(result)) {
+      void result
+        .catch((error) => {
+          console.error(`[${this.options.collection.domain}] Failed to read from storage:`, error);
+        })
+        .then(finish);
+      return false;
+    }
+
+    finish();
+    return true;
+  }
+
+  /** The keys to look up, if the items of a query can only be the ones with certain ids. */
+  protected idKeys(collQuery: CollQuery<TCollection>): string[] | undefined {
+    const condition: unknown = (collQuery.query as Record<string, unknown>)[
+      this.options.collection.id as string
+    ];
+
+    if (condition === undefined || condition === null) {
+      return undefined;
+    }
+
+    if (typeof condition !== 'object' || condition instanceof Date) {
+      return [simpleHash(condition)];
+    }
+
+    if (Array.isArray(condition)) {
+      return undefined;
+    }
+
+    const operators = condition as { $eq?: unknown; $in?: unknown };
+
+    if (operators.$eq !== undefined && operators.$eq !== null) {
+      return [simpleHash(operators.$eq)];
+    }
+
+    if (Array.isArray(operators.$in)) {
+      return operators.$in.map((id) => simpleHash(id));
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Read the items of the given queries from the storage into memory - in the cheapest way that is possible:
+   * 1. by key, if the keys are known: from the list that is kept for queries whose items were dropped from memory, or from a filter on the id
+   * 2. not at all, if everything that is in the storage is in memory already
+   * 3. by walking through all stored items otherwise
+   */
+  protected loadFromStorage(queries: CollQuery<TCollection>[]): void | Promise<void> {
+    const { storage } = this;
+
+    if (
+      !storage ||
+      queries.length === 0 ||
+      // Versions in the storage would mean nothing to us
+      (this.storageEpoch !== undefined &&
+        this.epoch !== undefined &&
+        this.storageEpoch !== this.epoch)
+    ) {
+      return;
+    }
+
+    const add = (key: string, stored: StoredItem) => {
+      if (this.base.has(key)) {
+        return;
+      }
+
+      const item = stored.item as GetParam<TCollection, 'item'>;
+
+      for (const collQuery of this.queries.values()) {
+        if (
+          collQuery.verified &&
+          collQuery.loaded &&
+          collQuery.cursor &&
+          stored.v <= collQuery.cursor[1] &&
+          matchesUntyped(item, collQuery.query)
+        ) {
+          // A query that is up to date would have the item, if it still existed in that version
+          storage.setItem(key, undefined);
+          this.noteStored(key, undefined);
+          return;
+        }
+      }
+
+      this.base.set(key, { item, v: stored.v, order: this.nextOrder++, stored: true });
+      this.changed(key);
+
+      // Queries that are connected to the server don't expect items to appear out of nowhere
+      for (const collQuery of this.wire.values()) {
+        if (!queries.includes(collQuery) && matchesUntyped(item, collQuery.query)) {
+          suspects.add(collQuery);
+        }
+      }
+    };
+
+    const suspects = new Set<CollQuery<TCollection>>();
+
+    const confirm = () => {
+      for (const collQuery of suspects) {
+        if (collQuery.isSyncing) {
+          collQuery.verifyAgain = true;
+        } else if (collQuery.wireKey && collQuery.isActive()) {
+          this.enable(collQuery, true);
+        }
+      }
+    };
+
+    const keys = new Set<string>();
+    const byKey: CollQuery<TCollection>[] = [];
+    const byScan: CollQuery<TCollection>[] = [];
+
+    for (const collQuery of queries) {
+      const known = collQuery.idList ?? this.idKeys(collQuery);
+
+      if (known) {
+        byKey.push(collQuery);
+
+        for (const key of known) {
+          if (!this.base.has(key)) {
+            keys.add(key);
+          }
+        }
+      } else {
+        byScan.push(collQuery);
+      }
+    }
+
+    const matchesOneOf = (item: unknown, candidates: CollQuery<TCollection>[]) =>
+      candidates.some((collQuery) => matchesUntyped(item, collQuery.query));
+
+    const scan = (): void | Promise<void> => {
+      if (byScan.length === 0) {
+        return;
+      }
+
+      return then(storage.countItems(), (count) => {
+        let inMemory = 0;
+
+        for (const record of this.base.values()) {
+          if (record.stored) {
+            inMemory++;
+          }
+        }
+
+        if (count <= inMemory) {
+          // There is nothing in the storage that we don't have
+          return;
+        }
+
+        const known = Array.from(this.queries.values());
+
+        return storage.scanItems((key, parse) => {
+          if (this.base.has(key)) {
+            return;
+          }
+
+          const stored = parse();
+
+          if (!stored) {
+            return;
+          }
+
+          if (matchesOneOf(stored.item, byScan)) {
+            add(key, stored);
+          } else if (!matchesOneOf(stored.item, known)) {
+            // No query asks for it anymore, so nothing would ever keep it up to date
+            storage.setItem(key, undefined);
+          }
+        });
+      });
+    };
+
+    return then(
+      then(
+        storage.readItems(Array.from(keys), (key, stored) => {
+          if (matchesOneOf(stored.item, byKey)) {
+            add(key, stored);
+          }
+        }),
+        scan,
+      ),
+      confirm,
+    );
+  }
+
+  /** Whether the item is known to be in the storage for a query whose items are not in memory. */
+  protected isListed(key: string): boolean {
+    for (const collQuery of this.queries.values()) {
+      if (collQuery.idList?.has(key)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /** An item was written to or removed from the storage: Keep the lists of queries up to date, whose items are only there. */
+  protected noteStored(key: string, item: GetParam<TCollection, 'item'> | undefined): void {
+    if (!this.storage?.writable) {
+      return;
+    }
+
+    for (const collQuery of this.queries.values()) {
+      if (!collQuery.idList) {
+        continue;
+      }
+
+      if (item !== undefined && matchesUntyped(item, collQuery.query)) {
+        collQuery.idList.add(key);
+      } else {
+        collQuery.idList.delete(key);
+      }
+    }
+  }
 
   protected persistMutation(mutation: PendingMutation<TCollection>): void {
     if (!this.options.persistPending) {
@@ -1217,28 +1563,22 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   protected persistMeta(): void {
     this.storage?.setMeta((): StoredMeta => {
-      const queries: StoredReleasedQuery[] = Array.from(this.queries.values())
-        .filter((collQuery) => collQuery.cursor !== null)
-        .map((collQuery) => ({
-          query: collQuery.query,
-          cursor: collQuery.cursor,
-          lastActive: collQuery.isActive() ? Date.now() : collQuery.lastActive,
-          ...(collQuery.released ? { released: true } : {}),
-        }));
-
-      for (const [key, stored] of this.releasedQueries) {
-        if (this.queries.get(key)?.cursor == null) {
-          queries.push(stored);
-        }
-      }
-
-      return { epoch: this.epoch, queries };
+      return {
+        epoch: this.epoch,
+        queries: Array.from(this.queries.values())
+          .filter((collQuery) => collQuery.cursor !== null)
+          .map((collQuery) => ({
+            query: collQuery.query,
+            cursor: collQuery.cursor,
+            lastActive: collQuery.isActive() ? Date.now() : collQuery.lastActive,
+          })),
+      };
     });
   }
 
   /**
    * This client is now the one that writes to the storage.
-   * If another client was in charge before, the storage holds its state: What it had in addition is adopted, the rest is replaced with what we know.
+   * If another client was in charge before, the storage holds its state. For each item, whoever has seen later changes is right.
    */
   protected takeOver(): void {
     const { storage } = this;
@@ -1254,7 +1594,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    const merge = (state: Awaited<ReturnType<ClientStorage['load']>>) => {
+    const merge = (state: StoredState): void | Promise<void> => {
       if (this.disposed) {
         return;
       }
@@ -1262,32 +1602,26 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       storage.writable = true;
       this.isPersisting.set(true);
 
-      // Who knows more about an item - the storage or we? Whoever has seen later changes.
+      const sameEpoch =
+        state.meta?.epoch === undefined ||
+        this.epoch === undefined ||
+        state.meta.epoch === this.epoch;
+      const storedQueries = sameEpoch ? (state.meta?.queries ?? []) : [];
+
       // A query that is complete up to some position knows about everything it matches up to that position: what exists, and what does not.
       type Knowledge = { query: GetParam<TCollection, 'query'>; seq: number }[];
 
-      const sameEpoch = state.meta?.epoch === undefined || state.meta.epoch === this.epoch;
-      const storedQueries = (sameEpoch ? (state.meta?.queries ?? []) : []) as StoredReleasedQuery[];
-
-      if (!sameEpoch) {
-        // Versions in the storage mean nothing to us. It is replaced with what we have.
-        for (const key of state.items.keys()) {
-          storage.setItem(key, undefined);
-        }
-
-        state.items.clear();
-        state.meta = null;
-      }
-
       const theirs: Knowledge = storedQueries
-        .filter((stored) => stored.cursor && !stored.released)
+        .filter((stored) => stored.cursor)
         .map((stored) => ({
           query: stored.query as GetParam<TCollection, 'query'>,
           seq: stored.cursor![1],
         }));
 
-      const ours: Knowledge = Array.from(this.queries.values())
-        .filter((collQuery) => collQuery.cursor !== null && !collQuery.released)
+      const inMemory = Array.from(this.queries.values()).filter((collQuery) => collQuery.loaded);
+
+      const ours: Knowledge = inMemory
+        .filter((collQuery) => collQuery.cursor !== null && collQuery.verified)
         .map((collQuery) => ({ query: collQuery.query, seq: collQuery.cursor![1] }));
 
       const knownUpTo = (knowledge: Knowledge, item: unknown) =>
@@ -1296,149 +1630,135 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           ...knowledge.filter(({ query }) => matchesUntyped(item, query)).map(({ seq }) => seq),
         );
 
-      for (const [key, stored] of state.items) {
-        const record = this.base.get(key);
+      const theirItems = new Map<string, StoredItem>();
 
-        if (record) {
-          if (stored.v > record.v && !(stored as StoredOrphan).orphan) {
+      const prepare = sameEpoch
+        ? storage.readItems(Array.from(this.base.keys()), (key, stored) => {
+            theirItems.set(key, stored);
+          })
+        : // Versions in the storage mean nothing to us. It is replaced with what we have.
+          storage.clearItems(() => false);
+
+      return then(prepare, () => {
+        this.storageEpoch = this.epoch ?? state.meta?.epoch;
+
+        for (const [key, record] of Array.from(this.base)) {
+          const stored = theirItems.get(key);
+
+          if (stored && stored.v > record.v) {
             // The storage has a later state
             this.base.set(key, {
               ...record,
               item: stored.item as GetParam<TCollection, 'item'>,
               v: stored.v,
+              stored: true,
             });
             this.changed(key);
+          } else if (
+            !stored &&
+            sameEpoch &&
+            knownUpTo(theirs, record.item) > knownUpTo(ours, record.item)
+          ) {
+            // The storage would have it, if it still existed
+            this.base.delete(key);
+            this.changed(key);
+          } else {
+            record.stored = true;
+            storage.setItem(key, { item: record.item, v: record.v });
           }
-        } else {
-          const us = knownUpTo(ours, stored.item);
+        }
 
-          if (us >= 0 && us >= knownUpTo(theirs, stored.item)) {
-            // We would have it, if it still existed
-            state.items.delete(key);
-            storage.setItem(key, undefined);
+        // Pending changes of the previous client must not get lost. Ours are already there.
+        state.mutations = state.mutations.filter(
+          (stored) =>
+            !this.outbox.some(
+              (mutation) => mutation.clientId === stored.clientId && mutation.n === stored.n,
+            ),
+        );
+
+        if (!sameEpoch) {
+          state.meta = null;
+        }
+
+        this.load(state, true);
+
+        for (const mutation of this.outbox) {
+          this.persistMutation(mutation);
+        }
+
+        // What the storage has in addition for the queries that we show. They have to be confirmed by the server.
+        for (const collQuery of inMemory) {
+          // Keeps them from being dropped from memory in the meantime
+          collQuery.loading = true;
+        }
+
+        const sizeBefore = this.base.size;
+
+        return then(this.loadFromStorage(inMemory), () => {
+          for (const collQuery of inMemory) {
+            collQuery.loading = false;
+
+            // After that, a query is complete up to the later of both positions
+            const stored = storedQueries.find(
+              (candidate) => simpleHash(candidate.query) === collQuery.key,
+            );
+
+            if (collQuery.cursor && stored?.cursor && stored.cursor[1] > collQuery.cursor[1]) {
+              collQuery.cursor = stored.cursor;
+            }
+
+            if (this.base.size !== sizeBefore) {
+              collQuery.needsVerify = true;
+
+              if (collQuery.wireKey) {
+                this.enable(collQuery, true);
+              }
+            }
           }
-        }
-      }
 
-      for (const [key, record] of Array.from(this.base)) {
-        if (
-          !state.items.has(key) &&
-          knownUpTo(theirs, record.item) > knownUpTo(ours, record.item)
-        ) {
-          // The storage would have it, if it still existed
-          this.base.delete(key);
-          this.changed(key);
-        }
-      }
+          this.persistMeta();
+          this.flushOutbox();
+          this.scheduleRelease();
+        });
+      });
+    };
 
-      // After that, a query is complete up to the later of both positions
-      for (const stored of storedQueries) {
-        const collQuery = this.queries.get(simpleHash(stored.query));
-
-        if (
-          collQuery?.cursor &&
-          !collQuery.released &&
-          stored.cursor &&
-          !stored.released &&
-          stored.cursor[1] > collQuery.cursor[1]
-        ) {
-          collQuery.cursor = stored.cursor;
-        }
-      }
-
-      // Pending changes of the previous client must not get lost. Ours are already there.
-      state.mutations = state.mutations.filter(
-        (stored) =>
-          !this.outbox.some(
-            (mutation) => mutation.clientId === stored.clientId && mutation.n === stored.n,
-          ),
-      );
-
-      this.load(state, true);
-
-      for (const [key, record] of this.base) {
-        if (!record.orphan) {
-          storage.setItem(key, { item: record.item, v: record.v });
-        }
-      }
-
-      for (const mutation of this.outbox) {
-        this.persistMutation(mutation);
-      }
-
-      this.persistMeta();
-      this.flushOutbox();
+    const report = (error: unknown) => {
+      console.error(`[${this.options.collection.domain}] Failed to take over storage:`, error);
     };
 
     try {
-      const state = storage.load();
+      const result = then(storage.load(), merge);
 
-      if (isPromise(state)) {
-        state.then(merge, (error) => {
-          console.error(`[${this.options.collection.domain}] Failed to take over storage:`, error);
-        });
-      } else {
-        merge(state);
+      if (isPromise(result)) {
+        result.catch(report);
       }
     } catch (error) {
-      console.error(`[${this.options.collection.domain}] Failed to take over storage:`, error);
+      report(error);
     }
   }
 
-  protected load(state: Awaited<ReturnType<ClientStorage['load']>>, isTakeOver = false): void {
+  /** Called with what the storage knows when the client starts: Sync positions and pending changes. Items are read when queries ask for them. */
+  protected load(state: StoredState, isTakeOver = false): void {
     const { collection } = this.options;
     const threshold = Date.now() - calcDuration(this.options.retention ?? { days: 7 });
-    const retained: GetParam<TCollection, 'query'>[] = [];
-    const restoredQueries: CollQuery<TCollection>[] = [];
-    const storedEpoch = state.meta?.epoch;
-    this.epoch ??= storedEpoch;
 
-    for (const stored of (state.meta?.queries ?? []) as StoredReleasedQuery[]) {
+    if (!isTakeOver) {
+      this.storageEpoch = state.meta?.epoch;
+      this.epoch ??= state.meta?.epoch;
+    }
+
+    for (const stored of state.meta?.queries ?? []) {
       if (stored.lastActive < threshold) {
         continue;
       }
 
-      const query = stored.query as GetParam<TCollection, 'query'>;
-      retained.push(query);
-      const collQuery = this.getQuery(query);
-      restoredQueries.push(collQuery);
+      const collQuery = this.getQuery(stored.query as GetParam<TCollection, 'query'>);
 
       // Queries might have been used already, while the storage was still loading
-      // If items are missing, positions can't be trusted: Everything is fetched again.
-      if (collQuery.cursor === null && !state.isCorrupt) {
+      if (collQuery.cursor === null && this.storageEpoch === this.epoch) {
         collQuery.cursor = stored.cursor;
         collQuery.lastActive = stored.lastActive;
-        collQuery.released = !!stored.released;
-      }
-
-      if (collQuery.status === 'pending') {
-        collQuery.status = 'local';
-      }
-    }
-
-    for (const [key, record] of state.items as Map<string, StoredOrphan>) {
-      const item = record.item as GetParam<TCollection, 'item'>;
-      const isOrphan = record.orphan !== undefined;
-
-      if (
-        !retained.some((query) => matchesUntyped(item, query)) ||
-        // Left behind before versions were reset: Its version means nothing anymore.
-        (isOrphan && record.orphan !== (storedEpoch ?? ''))
-      ) {
-        // Not covered by any query anymore: Nothing keeps it up to date.
-        this.storage?.setItem(key, undefined);
-      } else if (!this.base.has(key)) {
-        this.base.set(key, { item, v: record.v, order: this.nextOrder++, orphan: isOrphan });
-
-        if (isOrphan) {
-          // The item has missed whatever happened after it was left behind.
-          // Queries that were in sync later would never find out. So they have to compare everything with the server.
-          for (const collQuery of restoredQueries) {
-            if (!collQuery.released && matchesUntyped(item, collQuery.query)) {
-              collQuery.cursor = null;
-            }
-          }
-        }
       }
     }
 
@@ -1455,6 +1775,14 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       mutations = [];
     }
 
+    // Changes that were made while the storage was being read, might have made it there already
+    mutations = mutations.filter(
+      (stored) =>
+        !this.outbox.some(
+          (mutation) => mutation.clientId === stored.clientId && mutation.n === stored.n,
+        ),
+    );
+
     const restored = mutations.map((mutation): PendingMutation<TCollection> => {
       const id = (
         mutation.type === 'put'
@@ -1468,20 +1796,30 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.outbox = [...restored, ...this.outbox];
     this.hasPendingChanges.set(this.outbox.length > 0);
     this.rebuildOverlay();
-    this.loaded = true;
 
+    for (const mutation of restored) {
+      this.changed(mutation.key);
+    }
+
+    if (isTakeOver) {
+      return;
+    }
+
+    this.loaded = true;
     const now = Date.now();
 
     for (const collQuery of this.queries.values()) {
-      // Results were calculated without the loaded items
-      collQuery.members = undefined;
-
       if (!collQuery.isActive()) {
         collQuery.idleSince = now;
       }
+
+      if (collQuery.isActive() || collQuery.members) {
+        // Somebody has been waiting for this query
+        this.ensureLoaded(collQuery);
+      }
     }
 
-    if (this.options.connection.isConnected && !isTakeOver) {
+    if (this.options.connection.isConnected) {
       this.online(true);
     }
 

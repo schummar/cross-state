@@ -13,6 +13,10 @@ export interface IndexedDBStorageOptions {
    * @default globalThis.indexedDB
    */
   indexedDB?: IDBFactory;
+  /** Belongs to a custom IndexedDB implementation.
+   * @default globalThis.IDBKeyRange
+   */
+  IDBKeyRange?: typeof IDBKeyRange;
 }
 
 export interface IndexedDBStorage extends PersistStorageWithListItems {
@@ -23,6 +27,17 @@ export interface IndexedDBStorage extends PersistStorageWithListItems {
   listItems(): Promise<Map<string, string>>;
   /** Writes (value) and removes (null) any number of entries in a single transaction. */
   setItems(entries: [key: string, value: string | null][]): Promise<void>;
+  /** Reads the given entries in a single transaction. null for entries that do not exist. */
+  getItems(keys: string[]): Promise<(string | null)[]>;
+  /** Reads all entries whose keys start with the prefix, chunk by chunk - so they are never in memory all at once. */
+  scan(
+    prefix: string,
+    options?: { chunkSize?: number },
+  ): AsyncIterable<[key: string, value: string][]>;
+  /** The keys of all entries whose keys start with the prefix. Does not read the values. */
+  listKeys(prefix: string): Promise<string[]>;
+  /** The number of entries whose keys start with the prefix. Does not read them. */
+  count(prefix: string): Promise<number>;
   /** Close the database connection. It is re-opened when the storage is used again. */
   close(): void;
 }
@@ -122,6 +137,12 @@ export function createIndexedDBStorage(options: IndexedDBStorageOptions = {}): I
     });
   }
 
+  /** All keys that start with the prefix - optionally only the ones after a given key. */
+  function prefixRange(prefix: string, after?: string): IDBKeyRange {
+    const KeyRange = options.IDBKeyRange ?? globalThis.IDBKeyRange;
+    return KeyRange.bound(after ?? prefix, `${prefix}\uffff`, after !== undefined, false);
+  }
+
   return {
     async getItem(key) {
       const request = await transaction('readonly', (store) => store.get(key));
@@ -169,6 +190,66 @@ export function createIndexedDBStorage(options: IndexedDBStorageOptions = {}): I
           }
         }
       });
+    },
+
+    async getItems(keys) {
+      if (keys.length === 0) {
+        return [];
+      }
+
+      const requests = await transaction('readonly', (store) => keys.map((key) => store.get(key)));
+
+      return requests.map((request) =>
+        typeof request.result === 'string' ? request.result : null,
+      );
+    },
+
+    async *scan(prefix, { chunkSize = 500 } = {}) {
+      let after: string | undefined;
+
+      for (;;) {
+        // One transaction per chunk: Transactions don't stay open while the caller works on a chunk
+        const range = prefixRange(prefix, after);
+        const { keys, values } = await transaction('readonly', (store) => ({
+          keys: store.getAllKeys(range, chunkSize),
+          values: store.getAll(range, chunkSize),
+        }));
+
+        const chunk: [string, string][] = [];
+
+        for (const [index, key] of keys.result.entries()) {
+          const value: unknown = values.result[index];
+
+          if (typeof key === 'string' && typeof value === 'string') {
+            chunk.push([key, value]);
+          }
+        }
+
+        if (chunk.length > 0) {
+          yield chunk;
+        }
+
+        const last = keys.result.at(-1);
+
+        if (keys.result.length < chunkSize || typeof last !== 'string') {
+          return;
+        }
+
+        after = last;
+      }
+    },
+
+    async listKeys(prefix) {
+      const request = await transaction('readonly', (store) =>
+        store.getAllKeys(prefixRange(prefix)),
+      );
+
+      return request.result.filter((key): key is string => typeof key === 'string');
+    },
+
+    async count(prefix) {
+      const request = await transaction('readonly', (store) => store.count(prefixRange(prefix)));
+      return request.result;
     },
 
     close() {
