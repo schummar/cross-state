@@ -1,4 +1,12 @@
 import {
+  applyChangeOps,
+  diffChangeOps,
+  mergeChangeOps,
+  toChangeOps,
+  type ChangeOp,
+  type ChangesInput,
+} from '@collection/changes';
+import {
   ClientStorage,
   type ClientStorageBackend,
   type StoredItem,
@@ -37,9 +45,11 @@ import isPromise from '@lib/isPromise';
 import { queue, type Queue } from '@lib/queue';
 
 export interface CollectionRejection<TCollection extends Collection> {
-  type: 'put' | 'delete';
+  type: 'put' | 'update' | 'delete';
   /** Set for type 'put' */
   item?: GetParam<TCollection, 'item'>;
+  /** Set for type 'update': The fields that should have been set, or removed if there is no value */
+  changes?: ChangeOp[];
   id: GetIdType<TCollection>;
   reason: RejectReason;
   message?: string;
@@ -159,6 +169,13 @@ interface BaseRecord<TCollection extends Collection> {
   stored?: boolean;
 }
 
+/** Callers are free to ignore the result, so it must not count as unhandled */
+function rejected(error: unknown): Promise<never> {
+  const promise = Promise.reject(error);
+  promise.catch(() => undefined);
+  return promise;
+}
+
 function then<T, S>(value: T | Promise<T>, next: (value: T) => S | Promise<S>): S | Promise<S> {
   return isPromise(value) ? value.then(next) : next(value);
 }
@@ -252,6 +269,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   protected outbox: PendingMutation<TCollection>[] = [];
   /** Result of applying the outbox: Shadows the base items. null means deleted. */
   protected overlay: Map<string, GetParam<TCollection, 'item'> | null> = new Map();
+  /** Keys with pending partial updates: Their overlay depends on the confirmed item. */
+  protected patched: Set<string> = new Set();
   /** Recently removed items. Protects against outdated updates arriving late while a sync is in progress. */
   protected tombstones: Map<string, number> = new Map();
   protected queries: Map<string, CollQuery<TCollection>> = new Map();
@@ -457,7 +476,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   /** Mutations that have not been confirmed by the server yet */
-  get pending(): { type: 'put' | 'delete'; id: GetIdType<TCollection> }[] {
+  get pending(): { type: 'put' | 'update' | 'delete'; id: GetIdType<TCollection> }[] {
     return this.outbox.map(({ type, id }) => ({ type, id }));
   }
 
@@ -494,6 +513,49 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   put(item: GetParam<TCollection, 'item'>): Promise<void> {
     const id = item[this.options.collection.id] as GetIdType<TCollection>;
     return this.mutate('put', id, item);
+  }
+
+  /**
+   * Change some fields of an item and leave the rest alone - also what others change in the meantime. See `put`.
+   * Pass the fields to set (`undefined` removes a field; fields of nested objects in dot notation: `{ 'address.city': 'Berlin' }`),
+   * or a function that gets the item as it is known locally and returns the changed item: Then the direct fields that differ are sent.
+   */
+  update<const C>(
+    id: GetIdType<TCollection>,
+    changes:
+      | ChangesInput<GetParam<TCollection, 'item'>, C>
+      | ((item: GetParam<TCollection, 'item'>) => GetParam<TCollection, 'item'>),
+  ): Promise<void> {
+    let ops: ChangeOp[];
+
+    try {
+      if (typeof changes === 'function') {
+        const item = this.getItem(id);
+
+        if (item === undefined) {
+          throw new Error('The item is not known locally');
+        }
+
+        ops = diffChangeOps(item, (changes as (item: unknown) => Record<string, unknown>)(item));
+      } else {
+        ops = toChangeOps(changes as Record<string, unknown>);
+      }
+
+      // Fails for paths that can't be followed
+      applyChangeOps(this.getItem(id) ?? {}, ops);
+    } catch (error) {
+      return rejected(error);
+    }
+
+    if (ops.length === 0) {
+      return Promise.resolve();
+    }
+
+    if (this.overlay.get(simpleHash(id)) === null && !this.patched.has(simpleHash(id))) {
+      return rejected(new Error('The item has been deleted'));
+    }
+
+    return this.mutate('update', id, { id, ops });
   }
 
   /** Delete an item. See `put`. */
@@ -915,6 +977,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
             type: mutation.type,
             id: mutation.id,
             item: mutation.type === 'put' ? mutation.payload : undefined,
+            changes:
+              mutation.type === 'update'
+                ? (mutation.payload as { ops: ChangeOp[] }).ops
+                : undefined,
             reason: message[2],
             message: message[3] ?? undefined,
           };
@@ -1138,7 +1204,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   ///////////////////////////////////////////////////////////////////////////////
 
   protected mutate(
-    type: 'put' | 'delete',
+    type: 'put' | 'update' | 'delete',
     id: GetIdType<TCollection>,
     payload: unknown,
   ): Promise<void> {
@@ -1152,8 +1218,21 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       if (last && !last.tried) {
         // The server has not seen the last change to this item yet, so it simply becomes this one.
         // It keeps its base version and age: What the user has seen dates from then.
-        last.type = type;
-        last.payload = payload;
+        if (type !== 'update') {
+          last.type = type;
+          last.payload = payload;
+        } else if (last.type === 'put') {
+          last.payload = applyChangeOps(last.payload, (payload as { ops: ChangeOp[] }).ops);
+        } else if (last.type === 'update') {
+          last.payload = {
+            id,
+            ops: mergeChangeOps(
+              (last.payload as { ops: ChangeOp[] }).ops,
+              (payload as { ops: ChangeOp[] }).ops,
+            ),
+          };
+        }
+
         last.readyAt = Math.min(now + wait, last.t + maxWait);
         last.settle.push({ resolve, reject });
         this.persistMutation(last);
@@ -1178,7 +1257,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     // Callers are free to ignore the result
     promise.catch(() => undefined);
 
-    this.overlay.set(key, type === 'put' ? (payload as GetParam<TCollection, 'item'>) : null);
+    this.refreshOverlay(key);
     this.localOrder = undefined;
     this.hasPendingChanges.set(true);
     this.persistMutation(this.outbox.findLast((pending) => pending.key === key)!);
@@ -1301,13 +1380,54 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   protected rebuildOverlay(): void {
     this.overlay.clear();
+    this.patched.clear();
     this.localOrder = undefined;
 
+    for (const key of new Set(this.outbox.map((mutation) => mutation.key))) {
+      this.refreshOverlay(key);
+    }
+  }
+
+  /** What the pending changes make of an item. Partial updates are applied to the item as the server has last confirmed it. */
+  protected refreshOverlay(key: string): void {
+    let item: GetParam<TCollection, 'item'> | undefined = this.base.get(key)?.item;
+    let isPending = false;
+    let isPatched = false;
+
     for (const mutation of this.outbox) {
-      this.overlay.set(
-        mutation.key,
-        mutation.type === 'put' ? (mutation.payload as GetParam<TCollection, 'item'>) : null,
-      );
+      if (mutation.key !== key) {
+        continue;
+      }
+
+      isPending = true;
+
+      if (mutation.type === 'put') {
+        item = mutation.payload as GetParam<TCollection, 'item'>;
+      } else if (mutation.type === 'delete') {
+        item = undefined;
+      } else {
+        isPatched = true;
+
+        if (item !== undefined) {
+          try {
+            item = applyChangeOps(item, (mutation.payload as { ops: ChangeOp[] }).ops);
+          } catch {
+            // The item has changed in a way that the update does not fit anymore. The server will refuse it.
+          }
+        }
+      }
+    }
+
+    if (isPending) {
+      this.overlay.set(key, item ?? null);
+    } else {
+      this.overlay.delete(key);
+    }
+
+    if (isPatched) {
+      this.patched.add(key);
+    } else {
+      this.patched.delete(key);
     }
   }
 
@@ -1327,6 +1447,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
    * Updates the results of all queries. That takes one look at the item per query, no matter how many items there are.
    */
   protected changed(key: string): void {
+    if (this.patched.has(key)) {
+      // The confirmed item might have changed underneath a pending partial update
+      this.refreshOverlay(key);
+    }
+
     const item = this.view(key);
 
     for (const collQuery of Array.from(this.queries.values())) {
@@ -2005,7 +2130,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       const id = (
         mutation.type === 'put'
           ? (mutation.payload as GetParam<TCollection, 'item'>)[collection.id]
-          : mutation.payload
+          : mutation.type === 'update'
+            ? (mutation.payload as { id: unknown }).id
+            : mutation.payload
       ) as GetIdType<TCollection>;
 
       return {

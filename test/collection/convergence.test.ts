@@ -62,10 +62,21 @@ async function simulate(seed: string, steps: number, serverOptions = {}, slowSto
     const actor = pick(actors);
     const action = int(100);
 
-    if (action < 25) {
+    if (action < 15) {
       void actor.peer.client.put(randomEmail());
+    } else if (action < 25) {
+      void actor.peer.client.update(
+        String(int(30)),
+        pick([
+          { subject: `Updated ${int(1000)}` },
+          { userId: String(1 + int(3)) },
+          { body: `Body ${int(1000)}`, subject: `Updated ${int(1000)}` },
+        ]),
+      );
     } else if (action < 35) {
       void actor.peer.client.delete(String(int(30)));
+    } else if (action < 42) {
+      await context.server.update(String(int(30)), { body: `Server ${int(1000)}` });
     } else if (action < 50) {
       await context.server.put(randomEmail());
     } else if (action < 58) {

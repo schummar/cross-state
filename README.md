@@ -456,7 +456,7 @@ function OpenTodos() {
 
   return open.map((todo) => (
     // visible immediately, confirmed by the server later - or rolled back
-    <li key={todo.id} onClick={() => client.put({ ...todo, done: true })}>
+    <li key={todo.id} onClick={() => client.update(todo.id, { done: true })}>
       {todo.title}
     </li>
   ));

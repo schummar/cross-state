@@ -15,8 +15,8 @@ export interface StoredMutation {
   n: number;
   /** Creation time. Orders mutations of different sessions. */
   t: number;
-  type: 'put' | 'delete';
-  /** The item for 'put', the id for 'delete' */
+  type: 'put' | 'update' | 'delete';
+  /** The item for 'put', the id for 'delete', `{ id, ops }` for 'update' */
   payload: unknown;
   baseVersion: number | null;
 }

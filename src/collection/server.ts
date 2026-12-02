@@ -1,5 +1,6 @@
 import type { Backplane } from '@collection/backplane';
 import { Changelog, type Change } from '@collection/changelog';
+import { applyChangeOps, isChangeOps, toChangeOps, type ChangesInput } from '@collection/changes';
 import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
@@ -173,10 +174,17 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
     case 'put':
     case 'delete':
       return (
+        isMutationId(a) && isVersion(c) && (d === undefined || d === null || typeof d === 'boolean')
+      );
+
+    case 'update':
+      return (
         isMutationId(a) &&
+        typeof b === 'object' &&
+        b !== null &&
+        isChangeOps((b as { ops?: unknown }).ops) &&
         isVersion(c) &&
-        (d === undefined || typeof d === 'boolean') &&
-        (message[5] === undefined || message[5] === null || isMutationId(message[5]))
+        (d === undefined || d === null || typeof d === 'boolean')
       );
 
     default:
@@ -368,6 +376,36 @@ export class ServerCollection<TCollection extends Collection> {
     });
   }
 
+  /**
+   * Change some fields of an item on behalf of the server itself. `undefined` removes a field, nested fields are given in dot notation.
+   * @returns null if the item does not exist
+   */
+  async update<const C>(
+    id: GetIdType<TCollection>,
+    changes: ChangesInput<GetParam<TCollection, 'item'>, C>,
+  ): Promise<StoreRecord<TCollection> | null> {
+    const ops = toChangeOps(changes as Record<string, unknown>);
+
+    return this.writeQueue(async () => {
+      for (;;) {
+        const old = await this.options.store.get(id);
+
+        if (!old) {
+          return null;
+        }
+
+        const change = await this.options.store.put(applyChangeOps(old.item, ops), {
+          ifVersion: old.v,
+        });
+
+        if (!isConflict(change)) {
+          this.publish(change);
+          return change.new as StoreRecord<TCollection>;
+        }
+      }
+    });
+  }
+
   /** Delete an item on behalf of the server itself. */
   async delete(id: GetIdType<TCollection>): Promise<boolean> {
     return this.writeQueue(async () => {
@@ -466,6 +504,7 @@ export class ServerCollection<TCollection extends Collection> {
       }
 
       case 'put':
+      case 'update':
       case 'delete': {
         const second = Math.floor(Date.now() / 1000);
 
@@ -996,7 +1035,7 @@ export class ServerCollection<TCollection extends Collection> {
 
   protected async mutate(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    message: CollectionUpMessage & { 0: 'put' | 'delete' },
+    message: CollectionUpMessage & { 0: 'put' | 'update' | 'delete' },
   ): Promise<void> {
     const { collection, store } = this.options;
     const [op, mutationId, payload, baseVersion, conditional] = message;
@@ -1023,6 +1062,12 @@ export class ServerCollection<TCollection extends Collection> {
           if (current && deepEqual(current.item, payload)) {
             v = current.v;
           }
+        } else if (op === 'update') {
+          const current = await store.get(payload.id as GetIdType<TCollection>);
+
+          if (current && deepEqual(current.item, applyChangeOps(current.item, payload.ops))) {
+            v = current.v;
+          }
         }
       } catch {
         // Then the client does not learn the version
@@ -1036,6 +1081,78 @@ export class ServerCollection<TCollection extends Collection> {
       // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
       const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
       const writeOptions = checked ? { ifVersion: baseVersion } : undefined;
+
+      if (op === 'update') {
+        const id = payload.id as GetIdType<TCollection>;
+
+        // Without a version check, somebody else might write between reading the item and writing the result. Then it is done again on top of that.
+        for (let attempt = 0; ; attempt++) {
+          const old = await store.get(id);
+
+          if (!old) {
+            reject('conflict', 'The item does not exist');
+            return;
+          }
+
+          let merged: GetParam<TCollection, 'item'>;
+
+          try {
+            merged = applyChangeOps(old.item, payload.ops);
+          } catch (error) {
+            reject('invalid', errorMessage(error));
+            return;
+          }
+
+          let result = collection.schema['~standard'].validate(merged);
+          if (isPromise(result)) {
+            result = await result;
+          }
+
+          if (result.issues) {
+            reject('invalid', result.issues.map((issue) => issue.message).join(', '));
+            return;
+          }
+
+          const item: GetParam<TCollection, 'item'> = result.value;
+
+          if (!deepEqual(item[collection.id], id)) {
+            reject('invalid', 'The id of an item can not be changed');
+            return;
+          }
+
+          if (!this.mayWrite(connection, old.item, item)) {
+            reject('forbidden');
+            return;
+          }
+
+          if (checked && old.v !== baseVersion) {
+            reject('conflict');
+            return;
+          }
+
+          if (deepEqual(old.item, item)) {
+            ack(old.v);
+            return;
+          }
+
+          const change = await store.put(item, { ifVersion: old.v });
+
+          if (isConflict(change)) {
+            if (checked || attempt >= 5) {
+              reject('conflict');
+              return;
+            }
+
+            continue;
+          }
+
+          this.publish(change);
+          this.whenApplied(change.seq, () => {
+            this.send(connection, [['ack', mutationId, change.seq]]);
+          });
+          return;
+        }
+      }
 
       if (op === 'put') {
         let result = collection.schema['~standard'].validate(payload);

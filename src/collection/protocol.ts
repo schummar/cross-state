@@ -1,3 +1,4 @@
+import type { ChangeOp } from '@collection/changes';
 /** Position in the change sequence of a collection. `epoch` identifies the lifetime of the sequence: When it changes, sequence numbers are not comparable anymore. */
 export type Cursor = [epoch: string, seq: number];
 
@@ -34,6 +35,14 @@ export type CollectionUpMessage =
       op: 'put',
       mutationId: MutationId,
       item: unknown,
+      baseVersion: number | null,
+      conditional?: boolean,
+    ]
+  /** Partial update: Only the given fields of the item are changed. Fails with 'conflict' if the item does not exist. */
+  | [
+      op: 'update',
+      mutationId: MutationId,
+      changes: { id: unknown; ops: ChangeOp[] },
       baseVersion: number | null,
       conditional?: boolean,
     ]

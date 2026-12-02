@@ -252,10 +252,11 @@ client.pending; // writes that are not confirmed yet
 
 ```ts
 client.put({ id: '42', userId: '1', title: 'Buy milk', done: false }); // create or replace
+client.update('42', { done: true }); // change some fields
 client.delete('42');
 ```
 
-Both are optimistic: The change shows up in all local queries immediately. The server confirms it later - or refuses it, in which case the change is rolled back.
+All of them are optimistic: The change shows up in all local queries immediately. The server confirms it later - or refuses it, in which case the change is rolled back.
 
 ```ts
 import { CollectionRejectError } from 'cross-state/collection';
@@ -285,6 +286,30 @@ What you get without doing anything:
 - A write whose confirmation got lost is sent again, but not applied twice.
 - While a write is pending, it wins over changes that arrive from the server, so the UI does not flicker.
 - Items keep their position in a list while they have pending changes.
+
+### Partial updates
+
+`put` replaces the whole item: if two people edit different fields at the same time, the later `put` overwrites the earlier one. `update` only sets the fields you name and leaves the rest alone - also what others change in the meantime.
+
+```ts
+client.update('42', { title: 'Buy oat milk', done: true });
+
+// Fields of nested objects in dot notation. Other fields of `address` stay as they are.
+client.update('42', { 'address.city': 'Berlin' });
+
+// undefined removes a field
+client.update('42', { note: undefined });
+
+// Or change the item as you know it: the direct fields that differ are sent
+client.update('42', (todo) => ({ ...todo, done: !todo.done }));
+```
+
+- Fields and paths are checked against the item type, like filters.
+- A value replaces what was there: an object or array given for a field is not merged into the old one. To change one field of a nested object, name its path. Paths lead through objects only, not into arrays.
+- The server applies the changes to the current item, validates the result with the schema and passes the old and the resulting item to `authorizeWrite`. The id can't be changed.
+- Updating an item that does not exist (anymore) is rejected with `'conflict'`.
+- While an update is pending, the item shows your fields on top of whatever arrives from the server for the other fields.
+- With `rejectStale` and for changes that were held back, an update is still refused if the item has changed at all since you have seen it - not only if the fields you touch have changed.
 
 ### Pending changes
 
@@ -323,7 +348,7 @@ createClientCollection({ collection: todos, connection, conditionalAfter: { minu
 
 A client sends a change to an item only when its previous change to that item has been confirmed. Changes to different items do not wait for each other.
 
-- What you change while a change is on its way is **merged**: three more edits to the item become one write with the last content. Every `put` and `delete` still returns its own promise; they all settle with the merged write.
+- What you change while a change is on its way is **merged**: three more edits to the item become one write with the last content. Partial updates are merged field by field. Every `put` and `delete` still returns its own promise; they all settle with the merged write.
 - The same happens to changes that are made offline: per item one write is sent on reconnect.
 - The item shows the latest content locally right away, as always. Only other clients see quick successive edits one round trip later, and possibly not every step in between.
 
@@ -359,6 +384,7 @@ Under both policies, a write that would not change anything is confirmed without
 
 ```ts
 await todoServer.put({ id: '42', userId: '1', title: 'Created by a job', done: false });
+await todoServer.update('42', { done: true });
 await todoServer.delete('42');
 ```
 
