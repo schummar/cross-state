@@ -1,5 +1,6 @@
 import { InMemoryBackplane } from '@collection/backplane';
 import { createClientCollection, type ClientCollectionOptions } from '@collection/client';
+import { decodeMessages } from '@collection/codec';
 import { createCollection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
 import { DirectConnection, type DirectConnectionOptions } from '@collection/directConnection';
@@ -189,12 +190,12 @@ export function setup(options: SetupOptions = {}): {
       sent,
       receivedOps(...ops) {
         return received.mock.calls
-          .flatMap(([, messages]) => messages)
+          .flatMap(([, messages]) => decodeMessages(messages))
           .filter((message) => ops.length === 0 || ops.includes(message[0]));
       },
       sentOps(...ops) {
         return sent.mock.calls
-          .flatMap(([, messages]) => messages)
+          .flatMap(([, messages]) => decodeMessages(messages))
           .filter((message) => ops.length === 0 || ops.includes(message[0]));
       },
       clear() {

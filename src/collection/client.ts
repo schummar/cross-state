@@ -6,6 +6,7 @@ import {
   type StoredMutation,
   type StoredState,
 } from '@collection/clientStorage';
+import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
 import { type ClientConnection } from '@collection/connection';
 import {
@@ -299,7 +300,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.cancels.push(
       connection.onMessage(collection.domain, (message) => {
-        this.receive(message);
+        this.receive(decodeMessages([message])[0]!);
       }),
       connection.onStatus((isConnected) => {
         if (isConnected) {
@@ -545,7 +546,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   protected send(messages: CollectionUpMessage[]): void {
-    this.options.connection.send(this.options.collection.domain, messages);
+    this.options.connection.send(this.options.collection.domain, encodeMessages(messages));
   }
 
   protected canSend(): boolean {
@@ -915,7 +916,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
             id: mutation.id,
             item: mutation.type === 'put' ? mutation.payload : undefined,
             reason: message[2],
-            message: message[3],
+            message: message[3] ?? undefined,
           };
 
           const error = new CollectionRejectError(rejection);
@@ -934,7 +935,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       case 'resync': {
         const [, wireKey] = message;
 
-        if (wireKey === undefined) {
+        if (wireKey === undefined || wireKey === null) {
           this.resync();
         } else {
           const collQuery = this.wire.get(wireKey);

@@ -3,7 +3,6 @@ import {
   type CollectionDownMessage,
   type CollectionUpMessage,
 } from '@collection/connection';
-import { fromExtendedJsonString, toExtendedJsonString } from '@lib/extendedJson';
 
 /** The subset of the WebSocket interface that is needed. Compatible with browsers' WebSocket and the `ws` package. */
 export interface WebSocketLike {
@@ -40,7 +39,7 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
       }
 
       try {
-        parsed = fromExtendedJsonString(String(event.data)) as [
+        parsed = JSON.parse(String(event.data)) as [
           domain: string,
           messages: CollectionUpMessage[],
         ];
@@ -64,7 +63,7 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
     }
 
     try {
-      this.ws.send(toExtendedJsonString([domain, messages]));
+      this.ws.send(JSON.stringify([domain, messages]));
     } catch {
       // The socket is closing. The client will catch up after it has reconnected.
     }

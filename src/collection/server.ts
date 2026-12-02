@@ -1,5 +1,6 @@
 import type { Backplane } from '@collection/backplane';
 import { Changelog, type Change } from '@collection/changelog';
+import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
 import {
@@ -313,7 +314,17 @@ export class ServerCollection<TCollection extends Collection> {
     };
     this.connections.set(connection, state);
 
-    const cancelMessage = connection.onMessage(this.options.collection.domain, (message) => {
+    const cancelMessage = connection.onMessage(this.options.collection.domain, (encoded) => {
+      let message: typeof encoded;
+
+      try {
+        [message] = decodeMessages([encoded]) as [typeof encoded];
+      } catch {
+        // Nothing that our client would send
+        connection.close();
+        return;
+      }
+
       state
         .q(() => this.receive(connection, state, message))
         .catch((error) => {
@@ -374,7 +385,7 @@ export class ServerCollection<TCollection extends Collection> {
   /** Tell all clients to revalidate their queries. To be called when the data might have changed without the server knowing. */
   resync(): void {
     for (const connection of this.connections.keys()) {
-      connection.send(this.options.collection.domain, [['resync']]);
+      connection.send(this.options.collection.domain, encodeMessages([['resync']]));
     }
   }
 
@@ -479,7 +490,7 @@ export class ServerCollection<TCollection extends Collection> {
     messages: CollectionDownMessage[],
   ): void {
     if (messages.length > 0 && this.connections.has(connection)) {
-      connection.send(this.options.collection.domain, messages);
+      connection.send(this.options.collection.domain, encodeMessages(messages));
     }
   }
 
@@ -1260,14 +1271,25 @@ export class ServerCollection<TCollection extends Collection> {
       }
     }
 
-    for (const connection of update) {
-      this.sendChange(connection, ['update', change.new!.item, change.new!.v], change.seq);
+    // Encoded once, however many connections receive it
+    const encode = (message: CollectionDownMessage) =>
+      encodeMessages<CollectionDownMessage>([message, ['seq', change.seq]]);
+
+    if (update.size > 0) {
+      const encoded = encode(['update', change.new!.item, change.new!.v]);
+
+      for (const connection of update) {
+        this.sendChange(connection, encoded, change.seq);
+      }
     }
+
+    let encodedRemove: CollectionDownMessage[] | undefined;
 
     for (const connection of remove) {
       // The item might have left one query of the connection, but still be part of another one
       if (!update.has(connection)) {
-        this.sendChange(connection, ['remove', change.id, change.seq], change.seq);
+        encodedRemove ??= encode(['remove', change.id, change.seq]);
+        this.sendChange(connection, encodedRemove, change.seq);
       }
     }
 
@@ -1277,14 +1299,14 @@ export class ServerCollection<TCollection extends Collection> {
 
   protected sendChange(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    message: CollectionDownMessage,
+    encoded: CollectionDownMessage[],
     seq: number,
   ): void {
     const state = this.connections.get(connection);
 
     if (state) {
       state.sentSeq = seq;
-      this.send(connection, [message, ['seq', seq]]);
+      connection.send(this.options.collection.domain, encoded);
     }
   }
 

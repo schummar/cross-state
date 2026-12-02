@@ -15,6 +15,7 @@ import {
   type User,
 } from './fixtures';
 import { createClientCollection } from '@collection/client';
+import { decodeMessages } from '@collection/codec';
 import { createCollection } from '@collection/collection';
 import { DirectConnection } from '@collection/directConnection';
 import { InMemoryStore } from '@collection/inMemoryStore';
@@ -655,8 +656,9 @@ describe('many connections', () => {
     }
     await server.put(item);
 
-    // 2 distinct queries - not 50 subscriptions. (Checked before the clients receive the item and look at it themselves.)
-    expect(evaluations).toBe(2);
+    // 2 distinct queries - not 50 subscriptions. And the item is encoded once for all of them.
+    // (Checked before the clients receive the item and look at it themselves.)
+    expect(evaluations).toBe(3);
     await settle();
     expect(peers.filter((peer) => peer.receivedOps('update').length === 1)).toHaveLength(25);
     expect(peers.filter((peer) => peer.receivedOps().length === 0)).toHaveLength(25);
@@ -741,7 +743,7 @@ describe('changing rights', () => {
     await server.put(createEmail(2, { userId: '2', subject: 'For Bob' }));
     await settle();
 
-    const messages = received.mock.calls.flatMap(([, batch]) => batch);
+    const messages = received.mock.calls.flatMap(([, batch]) => decodeMessages(batch));
     expect(messages).toEqual([
       ['resync', expect.any(String)],
       ['update', createEmail(2, { userId: '2', subject: 'For Bob' }), 5],

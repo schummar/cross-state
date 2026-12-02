@@ -687,7 +687,7 @@ new ServerCollection({
 
 ## Custom transports
 
-The WebSocket connections serialize messages as JSON that preserves dates, maps, sets and bigints. To use something else, extend `ClientConnection` and `ServerConnection`:
+Messages are handed to connections in a form that survives plain JSON: dates, maps, sets and bigints are already encoded, and decoded again on the other side. So a transport only has to carry JSON - `JSON.stringify` and `JSON.parse` are enough, which is all the WebSocket connections do. To use something else, extend `ClientConnection` and `ServerConnection`:
 
 ```ts
 import { ClientConnection, type CollectionUpMessage } from 'cross-state/collection';
@@ -708,11 +708,11 @@ class MyClientConnection extends ClientConnection {
 
 The server side is the same with `ServerConnection`: call `this.receive(domain, messages)` for incoming messages, implement `send`, set `this.user`, and call `this.notifyClose()` when the connection ends. A server connection stands for one session - after a reconnect, create a new one.
 
-A transport should preserve the types of values. If it can't, use a filter schema that coerces (see "Filter validation") - the item schema already does the same for items.
+The encoding marks special values with the keys `__date`, `__map`, `__set` and `__bigint`. Items must not use these as field names.
 
 ### Testing
 
-`DirectConnection` connects a client and a server in the same process and can simulate connection losses:
+`DirectConnection` connects a client and a server in the same process and can simulate connection losses. Messages go through JSON on the way, as they would with a real transport:
 
 ```ts
 import { DirectConnection } from 'cross-state/collection';

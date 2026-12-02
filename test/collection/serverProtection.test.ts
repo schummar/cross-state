@@ -275,6 +275,36 @@ describe('limits', () => {
     error.mockRestore();
   });
 
+  test('a connection is closed when a message contains an invalid encoding', async () => {
+    const { createPeer, store } = setup({ server: { authorizeWrite: 'allow-all' } });
+    const peer = createPeer();
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    peer.link.client.send('email', [
+      ['put', ['x', 1], { ...createEmail(1), modifiedOn: { __bigint: 'not a number' } }, null],
+    ] as any);
+    await settle();
+
+    expect(peer.link.server.isClosed).toBe(true);
+    expect(store.get('1')?.item.subject).toBe('Hello 1');
+  });
+
+  test('values keep their types although the transport only knows JSON', async () => {
+    const { createPeer, store } = setup({ server: { authorizeWrite: 'allow-all' } });
+    const peer = createPeer();
+    const query = peer.client.getQuery({ modifiedOn: { $gte: new Date('2026-01-01') } });
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    await peer.client.put(createEmail(7, { modifiedOn: new Date('2026-05-05') }));
+    await settle();
+
+    expect(store.get('7')?.item.modifiedOn).toBeInstanceOf(Date);
+    expect(query.get().items.every((item) => item.modifiedOn instanceof Date)).toBe(true);
+    expect(query.get().items.some((item) => item.id === '7')).toBe(true);
+  });
+
   test('a WebSocket connection is closed when a message is too large', () => {
     const listeners: Record<string, (event: any) => void> = {};
     const ws = {

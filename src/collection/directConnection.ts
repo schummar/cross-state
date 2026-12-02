@@ -13,7 +13,9 @@ export interface DirectConnectionOptions<TUser> {
    * @default 0
    */
   delay?: number;
-  /** Simulate a network transport: Messages are serialized and parsed again. */
+  /** Simulate a network transport: Messages are serialized to JSON and parsed again.
+   * @default true
+   */
   serialize?: boolean;
 }
 
@@ -87,8 +89,8 @@ export class DirectConnection<TUser = unknown> {
 
   deliver<T>(messages: T, callback: (messages: T) => void): void {
     setTimeout(() => {
-      // Extended JSON is not available here on purpose: Plain JSON is the worst case for transports.
-      callback(this.options.serialize ? JSON.parse(JSON.stringify(messages)) : messages);
+      // Plain JSON is all that a transport has to preserve
+      callback(this.options.serialize === false ? messages : JSON.parse(JSON.stringify(messages)));
     }, this.options.delay ?? 0);
   }
 

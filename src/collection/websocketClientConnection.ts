@@ -3,7 +3,6 @@ import {
   type CollectionDownMessage,
   type CollectionUpMessage,
 } from '@collection/connection';
-import { fromExtendedJsonString, toExtendedJsonString } from '@lib/extendedJson';
 
 export interface WebSocketClientConnectionOptions {
   /** @default The current origin with ws(s) protocol */
@@ -69,7 +68,7 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
         return;
       }
 
-      const [domain, messages] = fromExtendedJsonString(String(event.data)) as [
+      const [domain, messages] = JSON.parse(String(event.data)) as [
         domain: string,
         messages: CollectionDownMessage[],
       ];
@@ -80,7 +79,7 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
 
   send(domain: string, messages: CollectionUpMessage[]): void {
     if (this.connected && this.ws?.readyState === 1) {
-      this.ws.send(toExtendedJsonString([domain, messages]));
+      this.ws.send(JSON.stringify([domain, messages]));
     }
   }
 
