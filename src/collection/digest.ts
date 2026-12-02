@@ -48,6 +48,13 @@ export class DigestAccumulator {
     this.lo ^= hash[1];
   }
 
+  /** Take an entry out again. Only valid for entries that have been added before. */
+  remove(hash: Hash64): void {
+    this.count--;
+    this.hi ^= hash[0];
+    this.lo ^= hash[1];
+  }
+
   toString(): string {
     return `${this.count.toString(36)}:${hashToString([this.hi >>> 0, this.lo >>> 0])}`;
   }

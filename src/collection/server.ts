@@ -157,7 +157,7 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
         a.length <= 10_000 &&
         (c === null ||
           (Array.isArray(c) && typeof c[0] === 'string' && Number.isSafeInteger(c[1]))) &&
-        (d === undefined || typeof d === 'boolean')
+        (d === undefined || typeof d === 'boolean' || d === 'cached')
       );
 
     case 'disable':
@@ -205,6 +205,11 @@ interface ConnectionState<TCollection extends Collection> {
 interface Subscription<TCollection extends Collection> {
   query: GetParam<TCollection, 'query'>;
   connections: Map<ServerConnection<GetParam<TCollection, 'user'>>, number>;
+  /**
+   * Fingerprint of all items that match the query, kept up to date with every change that passes through this server.
+   * Saves reading all ids and versions from the store whenever a client has to compare its state.
+   */
+  digest?: DigestAccumulator;
 }
 
 interface BackplaneMessage<TCollection extends Collection> {
@@ -483,7 +488,7 @@ export class ServerCollection<TCollection extends Collection> {
     key: string,
     rawQuery: unknown,
     cursor: Cursor | null,
-    verify: boolean,
+    verify: boolean | 'cached',
   ): Promise<void> {
     const { collection } = this.options;
 
@@ -557,7 +562,7 @@ export class ServerCollection<TCollection extends Collection> {
     state: ConnectionState<TCollection>,
     queryState: QueryState<TCollection>,
     cursor: Cursor | null,
-    verify: boolean,
+    verify: boolean | 'cached',
   ): Promise<void> {
     const { store } = this.options;
     const { signal } = queryState.ac;
@@ -621,7 +626,12 @@ export class ServerCollection<TCollection extends Collection> {
             .map((other) => other.query)
         : [];
 
-    const digestWhileStreaming = since === null && exclude.length === 0;
+    const subscription = this.subscriptions.get(queryState.hash);
+    // Only if the client explicitly asks for it, the fingerprint is worked out from scratch - that is how changes are found that passed us by.
+    const cached = verify === true ? undefined : subscription?.digest;
+    const digestWhileStreaming = !cached && since === null && exclude.length === 0;
+    const seqBefore = this.log.end;
+    let maxVersion = 0;
     const accumulator = new DigestAccumulator();
 
     let count = 0;
@@ -641,6 +651,7 @@ export class ServerCollection<TCollection extends Collection> {
 
         if (digestWhileStreaming) {
           accumulator.add(entryHash(mode, this.toEntry(record)));
+          maxVersion = Math.max(maxVersion, record.v);
         }
 
         if (++count > this.limits.maxQueryItems) {
@@ -654,6 +665,7 @@ export class ServerCollection<TCollection extends Collection> {
       for (const record of records) {
         if (digestWhileStreaming) {
           accumulator.add(entryHash(mode, this.toEntry(record)));
+          maxVersion = Math.max(maxVersion, record.v);
         }
 
         if (++count > this.limits.maxQueryItems) {
@@ -673,14 +685,25 @@ export class ServerCollection<TCollection extends Collection> {
 
     let digest: Digest;
 
-    if (digestWhileStreaming) {
-      digest = [mode, accumulator.count, accumulator.toString()];
+    if (cached) {
+      digest = [mode, cached.count, cached.toString()];
     } else {
-      for (const entry of await this.listEntries(query)) {
-        accumulator.add(entryHash(mode, entry));
+      if (!digestWhileStreaming) {
+        for (const entry of await this.listEntries(query)) {
+          accumulator.add(entryHash(mode, entry));
+          maxVersion = Math.max(maxVersion, entry.v);
+        }
       }
 
       digest = [mode, accumulator.count, accumulator.toString()];
+
+      // From now on the fingerprint can be kept up to date with the changes that are forwarded anyway.
+      // But only if it reflects exactly the state that we have seen so far - not if something has changed while it was worked out.
+      const current = this.subscriptions.get(queryState.hash);
+
+      if (current && this.log.end === seqBefore && maxVersion <= seqBefore && !this.log.hasGap) {
+        current.digest = accumulator;
+      }
     }
 
     if (signal.aborted) {
@@ -712,6 +735,24 @@ export class ServerCollection<TCollection extends Collection> {
     const mode = this.options.verify ?? 'version';
     const newCursor = this.cursor;
     const entries = await this.listEntries(queryState.query);
+
+    // The client's state did not fit the fingerprint. In case that was the fingerprint's fault: Now that all entries are at hand, it is replaced.
+    const subscription = this.subscriptions.get(queryState.hash);
+
+    if (subscription) {
+      const accumulator = new DigestAccumulator();
+      let maxVersion = 0;
+
+      for (const entry of entries) {
+        accumulator.add(entryHash(mode, entry));
+        maxVersion = Math.max(maxVersion, entry.v);
+      }
+
+      subscription.digest =
+        this.log.end === newCursor[1] && maxVersion <= newCursor[1] && !this.log.hasGap
+          ? accumulator
+          : undefined;
+    }
 
     if (queryState.ac.signal.aborted) {
       return;
@@ -1076,6 +1117,11 @@ export class ServerCollection<TCollection extends Collection> {
 
       this.epoch = state.epoch;
       this.log.reset(Math.max(state.seq, this.log.end));
+
+      for (const subscription of this.subscriptions.values()) {
+        subscription.digest = undefined;
+      }
+
       this.resync();
       this.runWaiting();
     } catch (error) {
@@ -1140,6 +1186,11 @@ export class ServerCollection<TCollection extends Collection> {
         if (this.log.hasGap) {
           // Changes got lost. We can't tell what clients have missed, so they have to find out themselves.
           this.log.reset();
+
+          for (const subscription of this.subscriptions.values()) {
+            subscription.digest = undefined;
+          }
+
           this.resync();
           this.runWaiting();
         }
@@ -1157,12 +1208,29 @@ export class ServerCollection<TCollection extends Collection> {
     const update = new Set<Connection>();
     const remove = new Set<Connection>();
 
-    for (const { query, connections } of this.subscriptions.values()) {
-      if (change.new && matchesUntyped(change.new.item, query)) {
+    const mode = this.options.verify ?? 'version';
+
+    for (const { query, connections, digest } of this.subscriptions.values()) {
+      const matchesNew = !!change.new && matchesUntyped(change.new.item, query);
+      // The old state only matters if the item is not part of the query anymore - or if a fingerprint has to be kept up to date
+      const matchesOld =
+        (!matchesNew || !!digest) && !!change.old && matchesUntyped(change.old.item, query);
+
+      if (digest) {
+        if (matchesOld) {
+          digest.remove(entryHash(mode, this.toEntry(change.old!)));
+        }
+
+        if (matchesNew) {
+          digest.add(entryHash(mode, this.toEntry(change.new!)));
+        }
+      }
+
+      if (matchesNew) {
         for (const connection of connections.keys()) {
           update.add(connection);
         }
-      } else if (change.old && matchesUntyped(change.old.item, query)) {
+      } else if (matchesOld) {
         for (const connection of connections.keys()) {
           remove.add(connection);
         }

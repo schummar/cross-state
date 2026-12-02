@@ -363,6 +363,113 @@ describe('long gaps are caught up by version and revalidated by digest', () => {
   });
 });
 
+describe('fingerprints are kept up to date by the server', () => {
+  test('after the first comparison, the store is not read again for that query', async () => {
+    const { createPeer, server, store } = setup({ server: { changelogSize: 0 } });
+    const peer = createPeer();
+    const other = createPeer();
+    const query = peer.client.getQuery({ userId: '1' });
+    using _ = query.subscribe(() => undefined);
+    // Somebody is always subscribed to the same query, so the server keeps its fingerprint
+    using _other = other.client.getQuery({ userId: '1' }).subscribe(() => undefined);
+    await settle();
+    const list = vi.spyOn(store, 'list');
+    const fullScans = () => list.mock.calls.filter(([, since]) => since === null).length;
+
+    const reconnect = async (changes: () => Promise<unknown>) => {
+      peer.link.disconnect();
+      await changes();
+      list.mockClear();
+      peer.clear();
+      peer.link.connect();
+      await settle();
+
+      const scans = fullScans();
+      expect(query.get().status).toBe('synced');
+      expect(ids(query.get().items)).toEqual(
+        ids(store.list({ userId: '1' }, null).map((record) => record.item)),
+      );
+      return { scans, reconciled: peer.sentOps('reconcile').length };
+    };
+
+    // The fingerprint was worked out while the items were sent for the first time.
+    // From then on, it follows the changes: new, changed, irrelevant ...
+    expect(await reconnect(() => server.put(createEmail(10)))).toEqual({ scans: 0, reconciled: 0 });
+
+    for (let round = 0; round < 3; round++) {
+      expect(
+        await reconnect(async () => {
+          await server.put(createEmail(11 + round));
+          await server.put(createEmail(1, { subject: `Round ${round}` }));
+          await server.put(createEmail(20 + round, { userId: '2' }));
+        }),
+      ).toEqual({ scans: 0, reconciled: 0 });
+    }
+
+    // ... and removed ones. The client has to find out what is gone, which takes one read - but the fingerprint was right.
+    expect(
+      await reconnect(async () => {
+        await server.delete('10');
+        await server.put(createEmail(3, { userId: '2' }));
+      }),
+    ).toEqual({ scans: 1, reconciled: 1 });
+
+    expect(await reconnect(() => server.put(createEmail(30)))).toEqual({ scans: 0, reconciled: 0 });
+  });
+
+  test('an explicit revalidation still reads the store, so changes behind the back of the server are found', async () => {
+    const { createPeer, server, store } = setup({ server: { changelogSize: 0 } });
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    // Make the server keep a fingerprint
+    peer.link.disconnect();
+    await server.put(createEmail(4));
+    peer.link.connect();
+    await settle();
+    peer.link.disconnect();
+    await server.put(createEmail(5));
+    peer.link.connect();
+    await settle();
+
+    store.tamper(null, '2');
+    peer.client.resync();
+    await settle();
+
+    expect(ids(query.get().items)).toEqual(['1', '3', '4', '5']);
+  });
+
+  test('a fingerprint that turns out wrong is thrown away', async () => {
+    const { createPeer, server, store } = setup({ server: { changelogSize: 0 } });
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+    await server.put(createEmail(4));
+    peer.link.connect();
+    await settle();
+
+    // The server does not notice this, so its fingerprint is wrong from now on
+    store.tamper(null, '2');
+    peer.client.resync();
+    await settle();
+    expect(ids(query.get().items)).toEqual(['1', '3', '4']);
+
+    // Later comparisons work again without extra rounds
+    peer.clear();
+    peer.link.disconnect();
+    await server.put(createEmail(5));
+    peer.link.connect();
+    await settle();
+
+    expect(ids(query.get().items)).toEqual(['1', '3', '4', '5']);
+    expect(peer.sentOps('reconcile')).toEqual([]);
+  });
+});
+
 describe('interrupted syncs', () => {
   test('a connection loss during the initial sync does not leave gaps', async () => {
     const initialData = Array.from({ length: 30 }, (_, index) => createEmail(index));

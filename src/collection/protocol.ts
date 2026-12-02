@@ -14,8 +14,13 @@ export type DiffEntry = [id: unknown, v: number, contentHash?: string];
 export type RejectReason = 'invalid' | 'forbidden' | 'conflict' | 'error';
 
 export type CollectionUpMessage =
-  /** Start syncing a query. `cursor` is the last known position for that query. `verify` forces a full revalidation. */
-  | [op: 'enable', key: string, query: unknown, cursor: Cursor | null, verify?: boolean]
+  /**
+   * Start syncing a query. `cursor` is the last known position for that query.
+   * `verify` makes the server skip its changelog and send a fingerprint to compare with:
+   * - true: The server works it out from the store. Finds everything, also changes that the server has not noticed.
+   * - 'cached': The server may use a fingerprint that it keeps up to date itself. Enough to check the client's state.
+   */
+  | [op: 'enable', key: string, query: unknown, cursor: Cursor | null, verify?: boolean | 'cached']
   | [op: 'disable', key: string]
   /** Second step of the revalidation: Hashes of all buckets of local items matching the query. */
   | [op: 'reconcile', key: string, bucketHashes: string[]]
