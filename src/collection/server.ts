@@ -30,6 +30,7 @@ import {
 import type { GetIdType, GetParam, GetParamIntersection } from '@collection/types';
 import type { DisposableCancel } from '@core/commonTypes';
 import disposable from '@lib/disposable';
+import { deepEqual } from '@lib/equals';
 import { simpleHash } from '@lib/hash';
 import isPromise from '@lib/isPromise';
 import { queue, type Queue } from '@lib/queue';
@@ -63,15 +64,125 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
    * @default 10_000
    */
   watermarkInterval?: number;
+  /** Protection against clients that misbehave. */
+  limits?: ServerLimits;
   /** How long (ms) to wait for changes that seem to be missing, before clients are told to revalidate.
    * @default 5000
    */
   gapTimeout?: number;
 }
 
+export interface ServerLimits {
+  /** Queries a connection can be subscribed to at the same time. More are refused.
+   * @default 100
+   */
+  maxSubscriptions?: number;
+  /** Conditions (fields and operators) a filter may consist of. Larger filters are refused.
+   * @default 100
+   */
+  maxFilterConditions?: number;
+  /** Values that `$in` and `$nin` may list.
+   * @default 1000
+   */
+  maxFilterValues?: number;
+  /** Changes a connection may send per second. More are rejected.
+   * @default 100
+   */
+  maxMutationsPerSecond?: number;
+  /** Items that a client may ask for at once while revalidating.
+   * @default 10_000
+   */
+  maxPullIds?: number;
+  /** Items a single query may return. Queries with more results fail.
+   * @default Infinity
+   */
+  maxQueryItems?: number;
+}
+
+const DEFAULT_LIMITS: Required<ServerLimits> = {
+  maxSubscriptions: 100,
+  maxFilterConditions: 100,
+  maxFilterValues: 1000,
+  maxMutationsPerSecond: 100,
+  maxPullIds: 10_000,
+  maxQueryItems: Infinity,
+};
+
+/** Counts what makes a filter expensive: its conditions and the longest list of values. */
+function measureFilter(filter: unknown): { conditions: number; values: number } {
+  let conditions = 0;
+  let values = 0;
+
+  const visit = (value: unknown, key?: string) => {
+    if (Array.isArray(value)) {
+      if (key === '$in' || key === '$nin') {
+        values = Math.max(values, value.length);
+      } else {
+        for (const entry of value) {
+          visit(entry);
+        }
+      }
+    } else if (typeof value === 'object' && value !== null && !(value instanceof Date)) {
+      for (const [entryKey, entry] of Object.entries(value)) {
+        conditions++;
+        visit(entry, entryKey);
+      }
+    }
+  };
+
+  visit(filter);
+  return { conditions, values };
+}
+
+const isMutationId = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.length === 2 &&
+  typeof value[0] === 'string' &&
+  Number.isSafeInteger(value[1]);
+
+const isVersion = (value: unknown): boolean => value === null || Number.isSafeInteger(value);
+
+/** Whether something that a client has sent is a message at all. Its content is checked where it is used. */
+function isValidMessage(message: unknown): message is CollectionUpMessage {
+  if (!Array.isArray(message)) {
+    return false;
+  }
+
+  const [op, a, b, c, d] = message as unknown[];
+
+  switch (op) {
+    case 'enable':
+      return (
+        typeof a === 'string' &&
+        a.length <= 10_000 &&
+        (c === null ||
+          (Array.isArray(c) && typeof c[0] === 'string' && Number.isSafeInteger(c[1]))) &&
+        (d === undefined || typeof d === 'boolean')
+      );
+
+    case 'disable':
+      return typeof a === 'string';
+
+    case 'reconcile':
+      return typeof a === 'string' && Array.isArray(b) && b.every((x) => typeof x === 'string');
+
+    case 'pull':
+      return typeof a === 'string' && Array.isArray(b);
+
+    case 'put':
+    case 'delete':
+      return isMutationId(a) && isVersion(c) && (d === undefined || typeof d === 'boolean');
+
+    default:
+      return false;
+  }
+}
+
 interface QueryState<TCollection extends Collection> {
   /** The key the client has chosen for this subscription */
   key: string;
+  /** The query as the client has asked for it */
+  raw: GetParam<TCollection, 'query'>;
   /** The query after read authorization has been applied */
   query: GetParam<TCollection, 'query'>;
   /** Identifies the effective query. Equal queries of different connections share match results. */
@@ -85,6 +196,9 @@ interface ConnectionState<TCollection extends Collection> {
   q: Queue;
   /** Up to which change the connection has been told that it is up to date */
   sentSeq: number;
+  /** For the rate limit: The second that is currently counted, and the changes within it */
+  mutationWindow: number;
+  mutationCount: number;
 }
 
 /** All connections that are subscribed to the same effective query. */
@@ -120,6 +234,7 @@ export class ServerCollection<TCollection extends Collection> {
   protected mutations: Map<string, number> = new Map();
   protected cancelBackplane?: () => void;
   protected cancelWatch?: () => void;
+  protected limits: Required<ServerLimits>;
   /** Index for forwarding changes: effective query -> connections */
   protected subscriptions: Map<string, Subscription<TCollection>> = new Map();
   protected watermarkTimer?: ReturnType<typeof setTimeout>;
@@ -127,6 +242,7 @@ export class ServerCollection<TCollection extends Collection> {
   protected waiting: { seq: number; callback: () => void }[] = [];
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
+    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
     this.log = new Changelog(options.changelogSize ?? 1000);
 
     const init = (state: { epoch: string; seq: number }) => {
@@ -182,6 +298,8 @@ export class ServerCollection<TCollection extends Collection> {
       queries: new Map(),
       q: queue(),
       sentSeq: this.log.end,
+      mutationWindow: 0,
+      mutationCount: 0,
     };
     this.connections.set(connection, state);
 
@@ -206,10 +324,8 @@ export class ServerCollection<TCollection extends Collection> {
       cancelUser();
     };
 
-    // The rights of the user might have changed. Start over, so nothing is forwarded according to the old ones.
     const cancelUser = connection.onUserChange(() => {
-      this.removeQueries(connection, state);
-      this.send(connection, [['resync']]);
+      this.reauthorize(connection, state);
     });
 
     const cancelClose = connection.onClose(cancel);
@@ -283,9 +399,23 @@ export class ServerCollection<TCollection extends Collection> {
       await this.ready;
     }
 
+    if (!isValidMessage(message)) {
+      // Nothing that our client would send. Whoever this is, we are done with them.
+      connection.close();
+      return;
+    }
+
+    const limits = this.limits;
+
     switch (message[0]) {
       case 'enable': {
         const [, key, query, cursor, verify] = message;
+
+        if (!state.queries.has(key) && state.queries.size >= limits.maxSubscriptions) {
+          this.send(connection, [['error', key, 'Too many subscriptions']]);
+          return;
+        }
+
         await this.enable(connection, state, key, query, cursor, verify ?? false);
         break;
       }
@@ -304,12 +434,30 @@ export class ServerCollection<TCollection extends Collection> {
 
       case 'pull': {
         const [, key, ids] = message;
+
+        if (ids.length > limits.maxPullIds) {
+          this.send(connection, [['error', key, 'Too many items requested']]);
+          return;
+        }
+
         await this.pull(connection, state, key, ids as GetIdType<TCollection>[]);
         break;
       }
 
       case 'put':
       case 'delete': {
+        const second = Math.floor(Date.now() / 1000);
+
+        if (state.mutationWindow !== second) {
+          state.mutationWindow = second;
+          state.mutationCount = 0;
+        }
+
+        if (++state.mutationCount > limits.maxMutationsPerSecond) {
+          this.send(connection, [['reject', message[1], 'error', 'Too many changes']]);
+          return;
+        }
+
         await this.writeQueue(() => this.mutate(connection, message));
         break;
       }
@@ -363,24 +511,29 @@ export class ServerCollection<TCollection extends Collection> {
       return;
     }
 
-    const { authorizeRead = 'allow-all' } = collection;
-    const allowed =
-      typeof authorizeRead === 'function'
-        ? authorizeRead(connection.user)
-        : authorizeRead === 'allow-all';
+    const size = measureFilter(query);
 
-    if (allowed === false) {
+    if (
+      size.conditions > this.limits.maxFilterConditions ||
+      size.values > this.limits.maxFilterValues
+    ) {
+      this.send(connection, [['error', key, 'Invalid query: filter is too large']]);
+      return;
+    }
+
+    const raw = query;
+    const effective = this.authorize(connection, raw);
+
+    if (effective === null) {
       this.send(connection, [['error', key, 'Forbidden']]);
       return;
     }
 
-    if (allowed !== true) {
-      // Users only get what they ask for and what they are allowed to see
-      query = andFilters(query, allowed);
-    }
+    query = effective;
 
     const queryState: QueryState<TCollection> = {
       key,
+      raw,
       query,
       hash: simpleHash(query),
       ac: new AbortController(),
@@ -389,13 +542,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     // From now on, changes that match the query are forwarded
     state.queries.set(key, queryState);
-
-    const subscription = this.subscriptions.get(queryState.hash) ?? {
-      query,
-      connections: new Map(),
-    };
-    subscription.connections.set(connection, (subscription.connections.get(connection) ?? 0) + 1);
-    this.subscriptions.set(queryState.hash, subscription);
+    this.subscribe(connection, queryState);
 
     void this.syncQuery(connection, state, queryState, cursor, verify).catch((error) => {
       if (!queryState.ac.signal.aborted) {
@@ -477,6 +624,7 @@ export class ServerCollection<TCollection extends Collection> {
     const digestWhileStreaming = since === null && exclude.length === 0;
     const accumulator = new DigestAccumulator();
 
+    let count = 0;
     let records = store.list(
       exclude.length > 0 ? andFilters(query, { $nor: exclude }) : query,
       since,
@@ -495,6 +643,10 @@ export class ServerCollection<TCollection extends Collection> {
           accumulator.add(entryHash(mode, this.toEntry(record)));
         }
 
+        if (++count > this.limits.maxQueryItems) {
+          break;
+        }
+
         buffer.push(['update', record.item, record.v]);
         flush(chunkSize);
       }
@@ -504,9 +656,19 @@ export class ServerCollection<TCollection extends Collection> {
           accumulator.add(entryHash(mode, this.toEntry(record)));
         }
 
+        if (++count > this.limits.maxQueryItems) {
+          break;
+        }
+
         buffer.push(['update', record.item, record.v]);
         flush(chunkSize);
       }
+    }
+
+    if (count > this.limits.maxQueryItems) {
+      this.removeQuery(connection, state, key);
+      this.send(connection, [['error', key, 'Too many items']]);
+      return;
     }
 
     let digest: Digest;
@@ -646,6 +808,93 @@ export class ServerCollection<TCollection extends Collection> {
     return entries;
   }
 
+  /** @returns what the user may see of what they ask for - or null, if that is nothing at all */
+  protected authorize(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    raw: GetParam<TCollection, 'query'>,
+  ): GetParam<TCollection, 'query'> | null {
+    const { authorizeRead = 'allow-all' } = this.options.collection;
+    const allowed =
+      typeof authorizeRead === 'function'
+        ? authorizeRead(connection.user)
+        : authorizeRead === 'allow-all';
+
+    if (allowed === false) {
+      return null;
+    }
+
+    // Users only get what they ask for and what they are allowed to see
+    return allowed === true ? raw : andFilters(raw, allowed);
+  }
+
+  /**
+   * The user of a connection or their rights have changed.
+   * Queries whose rules are still the same are left alone. The others are switched to the new rules at once - so nothing is forwarded
+   * according to the old ones, whatever the client does - and the client is asked to revalidate them.
+   */
+  protected reauthorize(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+  ): void {
+    for (const queryState of Array.from(state.queries.values())) {
+      const query = this.authorize(connection, queryState.raw);
+
+      if (query === null) {
+        this.removeQuery(connection, state, queryState.key);
+        this.send(connection, [['error', queryState.key, 'Forbidden']]);
+        continue;
+      }
+
+      const hash = simpleHash(query);
+
+      if (hash === queryState.hash) {
+        continue;
+      }
+
+      // What is on its way was collected with the old rights
+      queryState.ac.abort();
+      queryState.ac = new AbortController();
+      queryState.synced = false;
+
+      this.unsubscribe(connection, queryState);
+      queryState.query = query;
+      queryState.hash = hash;
+      this.subscribe(connection, queryState);
+
+      this.send(connection, [['resync', queryState.key]]);
+    }
+  }
+
+  protected subscribe(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    queryState: QueryState<TCollection>,
+  ): void {
+    const subscription = this.subscriptions.get(queryState.hash) ?? {
+      query: queryState.query,
+      connections: new Map(),
+    };
+    subscription.connections.set(connection, (subscription.connections.get(connection) ?? 0) + 1);
+    this.subscriptions.set(queryState.hash, subscription);
+  }
+
+  protected unsubscribe(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    queryState: QueryState<TCollection>,
+  ): void {
+    const subscription = this.subscriptions.get(queryState.hash);
+    const count = subscription?.connections.get(connection) ?? 0;
+
+    if (count > 1) {
+      subscription?.connections.set(connection, count - 1);
+    } else {
+      subscription?.connections.delete(connection);
+
+      if (subscription?.connections.size === 0) {
+        this.subscriptions.delete(queryState.hash);
+      }
+    }
+  }
+
   protected removeQuery(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     state: ConnectionState<TCollection>,
@@ -659,19 +908,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     queryState.ac.abort();
     state.queries.delete(key);
-
-    const subscription = this.subscriptions.get(queryState.hash);
-    const count = subscription?.connections.get(connection) ?? 0;
-
-    if (count > 1) {
-      subscription?.connections.set(connection, count - 1);
-    } else {
-      subscription?.connections.delete(connection);
-
-      if (subscription?.connections.size === 0) {
-        this.subscriptions.delete(queryState.hash);
-      }
-    }
+    this.unsubscribe(connection, queryState);
   }
 
   protected removeQueries(
@@ -741,6 +978,13 @@ export class ServerCollection<TCollection extends Collection> {
 
         if (!this.mayWrite(connection, old?.item ?? null, item)) {
           reject('forbidden');
+          return;
+        }
+
+        if (old && deepEqual(old.item, item)) {
+          // Nothing would change - typically a change that is sent again, because its confirmation got lost.
+          // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
+          this.send(connection, [['ack', mutationId, old.v]]);
           return;
         }
 

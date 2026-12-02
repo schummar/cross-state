@@ -20,6 +20,7 @@ import { DirectConnection } from '@collection/directConnection';
 import { InMemoryStore } from '@collection/inMemoryStore';
 import { ServerCollection, ServerCollectionHub } from '@collection/server';
 import { describe, expect, test, vi } from 'vite-plus/test';
+import { z } from 'zod';
 
 describe('fetching queries', () => {
   test('get resolves with all matching items', async () => {
@@ -730,18 +731,117 @@ describe('changing rights', () => {
     using _ = query.subscribe(() => undefined);
     await settle();
 
-    // A client that ignores the request to start over
+    // A client that ignores the request to revalidate
     const send = link.client.send.bind(link.client);
     link.client.send = () => undefined;
     received.mockClear();
 
     link.server.setUser(bob);
     await server.put(createEmail(1, { subject: 'Not for Bob' }));
-    await server.put(createEmail(2, { subject: 'For Bob, but he did not ask again' }));
+    await server.put(createEmail(2, { userId: '2', subject: 'For Bob' }));
     await settle();
 
-    expect(received.mock.calls.flatMap(([, messages]) => messages)).toEqual([['resync']]);
+    const messages = received.mock.calls.flatMap(([, batch]) => batch);
+    expect(messages).toEqual([
+      ['resync', expect.any(String)],
+      ['update', createEmail(2, { userId: '2', subject: 'For Bob' }), 5],
+      ['seq', 5],
+    ]);
     link.client.send = send;
+  });
+
+  test('a user change that does not change the rules sends nothing', async () => {
+    const { link, server, query, received } = setupPrivate();
+    using _ = query.subscribe(() => undefined);
+    await settle();
+    received.mockClear();
+
+    link.server.setUser({ ...alice, name: 'Alice, renamed' });
+    link.server.setUser({ ...alice });
+    await settle();
+    expect(received).not.toHaveBeenCalled();
+
+    // The subscription is still alive
+    await server.put(createEmail(1, { subject: 'Updated' }));
+    await settle();
+    expect(query.get().items.find((x) => x.id === '1')?.subject).toBe('Updated');
+    expect(query.get().status).toBe('synced');
+  });
+
+  test('only queries whose rules have changed are revalidated', async () => {
+    // Two collections on one connection: Reading emails depends on being an admin, reading notes on the team.
+    type Member = User & { team: string };
+    const Note = z.object({ id: z.string(), team: z.string() });
+    const notes = createCollection({
+      domain: 'notes',
+      schema: Note,
+      id: 'id',
+      authorizeRead: (user: Member) => ({ team: user.team }),
+    });
+    const emails = createCollection({
+      domain: 'email',
+      schema: Email,
+      id: 'id',
+      authorizeRead: (user: Member) => (user.isAdmin ? true : { userId: user.id }),
+    });
+    const hub = new ServerCollectionHub({
+      collections: [
+        new ServerCollection({
+          collection: emails,
+          store: new InMemoryStore({ collection: emails, initialData: exampleEmails }),
+        }),
+        new ServerCollection({
+          collection: notes,
+          store: new InMemoryStore({
+            collection: notes,
+            initialData: [
+              { id: 'a', team: 'red' },
+              { id: 'b', team: 'blue' },
+            ],
+          }),
+        }),
+      ],
+    });
+    const link = new DirectConnection<Member>({
+      user: { ...alice, team: 'red' },
+      accept: (connection) => hub.connect(connection),
+    });
+    const emailClient = createClientCollection({ collection: emails, connection: link.client });
+    const noteClient = createClientCollection({ collection: notes, connection: link.client });
+    const mine = emailClient.getQuery({});
+    const first = emailClient.getQuery({ id: '1' });
+    const teamNotes = noteClient.getQuery({});
+    using _1 = mine.subscribe(() => undefined);
+    using _2 = first.subscribe(() => undefined);
+    using _3 = teamNotes.subscribe(() => undefined);
+    await settle();
+
+    const received = vi.spyOn(link.client, 'receive');
+    const sent = vi.spyOn(link.client, 'send');
+
+    // Becoming an admin changes what can be read of emails, but not of notes
+    link.server.setUser({ ...alice, team: 'red', isAdmin: true });
+    await settle();
+
+    expect(mine.get().items).toHaveLength(3);
+    expect(received.mock.calls.filter(([domain]) => domain === 'notes')).toEqual([]);
+    expect(sent.mock.calls.filter(([domain]) => domain === 'notes')).toEqual([]);
+    expect(
+      received.mock.calls
+        .filter(([domain]) => domain === 'email')
+        .flatMap(([, batch]) => batch)
+        .filter((message) => message[0] === 'resync'),
+    ).toHaveLength(2);
+
+    // Changing the team is the other way around
+    received.mockClear();
+    sent.mockClear();
+    link.server.setUser({ ...alice, team: 'blue', isAdmin: true });
+    await settle();
+
+    expect(teamNotes.get().items).toEqual([{ id: 'b', team: 'blue' }]);
+    expect(received.mock.calls.filter(([domain]) => domain === 'email')).toEqual([]);
+    expect(sent.mock.calls.filter(([domain]) => domain === 'email')).toEqual([]);
   });
 
   test('a user who loses all rights is told so', async () => {

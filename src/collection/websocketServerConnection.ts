@@ -13,17 +13,31 @@ export interface WebSocketLike {
   addEventListener(type: 'close', listener: () => void): void;
 }
 
+export interface WebSocketServerConnectionOptions {
+  /** Messages with more characters than this end the connection.
+   * @default 1_000_000
+   */
+  maxMessageSize?: number;
+}
+
 /** Wraps a single, accepted WebSocket. Create one per incoming socket and pass it to `hub.connect`. */
 export class WebSocketServerConnection<TUser = unknown> extends ServerConnection<TUser> {
   constructor(
     public readonly ws: WebSocketLike,
     user?: TUser,
+    public readonly options: WebSocketServerConnectionOptions = {},
   ) {
     super();
     this.user = user;
 
     ws.addEventListener('message', (event) => {
       let parsed;
+
+      if (String(event.data).length > (options.maxMessageSize ?? 1_000_000)) {
+        // Nothing that our client would send
+        this.close();
+        return;
+      }
 
       try {
         parsed = fromExtendedJsonString(String(event.data)) as [

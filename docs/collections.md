@@ -278,10 +278,43 @@ createClientCollection({
 
 What you get without doing anything:
 
-- Writes made **offline** are queued and sent when the connection is back, in order.
-- A write whose confirmation got lost is sent again, but **not applied twice**.
+- Writes made while the connection is down are queued and sent when it is back, in order.
+- A write whose confirmation got lost is sent again, but not applied twice.
 - While a write is pending, it wins over changes that arrive from the server, so the UI does not flicker.
 - Items keep their position in a list while they have pending changes.
+
+### Pending changes
+
+A change is pending until the server has confirmed it. By default, pending changes only live as long as the page: a reload or a closed tab drops them. That fits apps that are usually online - a change that silently waits in storage would surprise the user, and might never reach the server if they don't come back.
+
+To keep users from losing changes by accident, ask before they leave:
+
+```ts
+import { guardPendingChanges } from 'cross-state/collection';
+
+const removeGuard = guardPendingChanges(todoClient, userClient);
+```
+
+It registers the browser's "leave page?" dialog only while one of the clients has pending changes. `client.hasPendingChanges` is a store, if you want to show the state yourself.
+
+Offline-first apps turn persistence on. Pending changes are then written to the [storage](#offline-and-persistence), survive reloads and are sent whenever the server is reachable again:
+
+```ts
+createClientCollection({ collection: todos, connection, storage, persistPending: true });
+```
+
+### Changes that were held back
+
+A change that could not be sent for a while - the client was offline - is old news when it finally arrives. Under "last write wins" it would overwrite whatever has happened on the server since. So a change that has waited for longer than `conditionalAfter` (default: 10 seconds) is sent with a condition: it is only applied if the item still is as the client last saw it. If nothing has changed, it is written as usual. If something has, it is rejected with `'conflict'` and arrives at `onReject`.
+
+```ts
+createClientCollection({ collection: todos, connection, conditionalAfter: { minutes: 1 } });
+```
+
+- The time counts from when the change was made.
+- A create that was held back means "only if it still does not exist". Deletes are checked the same way.
+- `0` makes every change conditional, `Infinity` none.
+- With the write policy `rejectStale` every change is conditional anyway.
 
 ### Write policies
 
@@ -290,6 +323,8 @@ By default, the last write that reaches the server wins. With `rejectStale`, a w
 ```ts
 new ServerCollection({ collection: todos, store, writePolicy: 'rejectStale' });
 ```
+
+Under both policies, a write that would not change anything is confirmed without doing anything: no new version, no message to other clients. That is what makes it safe to send a change again when its confirmation got lost - also to another server, and also under `rejectStale`.
 
 ### Writing on the server
 
@@ -333,13 +368,19 @@ The user is whatever you pass to the connection: `new WebSocketServerConnection(
 
 ### When rights change
 
-Rules are applied when a query starts. If a user's rights change while they are connected - a role is granted, a membership revoked - tell the connection:
+Rules are applied when a query starts. If a user or their rights change while they are connected - a role is granted, a membership revoked - tell the connection:
 
 ```ts
 connection.setUser({ ...user, isAdmin: false });
 ```
 
-All collections on that connection apply their rules again. The server stops forwarding according to the old rights at once, and the client revalidates its queries: it loses what it may not see anymore and gets what it may see now. To end a session altogether, call `connection.close()`.
+Call it on any change of the user; it is cheap. Each collection works out the rule for each running query again:
+
+- If nothing has changed for a query, nothing happens.
+- Otherwise the server switches that query to the new rule at once - nothing is forwarded according to the old rights anymore, whatever the client does - and asks the client to revalidate it: the client loses what it may not see anymore and gets what it may see now.
+- If the user may not read anything anymore, the query ends with the error `'Forbidden'`.
+
+The rule itself is never sent to the client. Write rules need nothing: `authorizeWrite` is evaluated for each write with the current user. To end a session altogether, call `connection.close()`.
 
 ### Filter validation
 
@@ -555,7 +596,32 @@ new ServerCollection({ collection, store, ...options });
 | `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable |
 | `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate   |
 
+| `limits` | see below | protection against clients that misbehave |
+
 `server.dispose()` stops timers and the backplane subscription.
+
+### Limits
+
+Servers don't trust clients. Anything that is not a valid message ends the connection. On top of that, these limits apply per connection:
+
+| `limits.`               | Default    | When exceeded                               |
+| ----------------------- | ---------- | ------------------------------------------- |
+| `maxSubscriptions`      | `100`      | further queries fail with an error          |
+| `maxFilterConditions`   | `100`      | the query fails with an error               |
+| `maxFilterValues`       | `1000`     | (`$in`, `$nin`) the query fails             |
+| `maxMutationsPerSecond` | `100`      | further changes are rejected with `'error'` |
+| `maxPullIds`            | `10_000`   | the request is refused                      |
+| `maxQueryItems`         | `Infinity` | the query fails with an error               |
+
+```ts
+new ServerCollection({
+  collection,
+  store,
+  limits: { maxSubscriptions: 20, maxQueryItems: 50_000 },
+});
+```
+
+`WebSocketServerConnection` closes the connection on messages larger than `maxMessageSize` (default: 1,000,000 characters): `new WebSocketServerConnection(socket, user, { maxMessageSize })`.
 
 ## Custom transports
 
@@ -642,7 +708,7 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **A query that was dropped from memory is not restored from storage within the same session.** While offline, it stays empty until the next reload. Raise `memoryRetention` if that matters.
 - **Starting or revalidating a query looks at all local items once.** Changes afterwards are cheap, but a client with hundreds of thousands of items and many short-lived queries will notice.
 - **The server checks every distinct query for every change.** Equal queries of many connections are evaluated once, but different queries are not indexed against each other yet.
-- **Resend protection is per node and in memory.** After a node restart or a switch to another node, a write that is sent again is applied again. That is harmless with `lastWriteWins`.
+- **A change that is sent again can be reported as a conflict.** Servers recognize a resend if it reaches the same server, or if the item still is what the change made it. If the confirmation got lost, the client reconnects to another server _and_ somebody else has changed the item in between, the resend is rejected with `'conflict'` under `rejectStale` - although it had been applied. The client still ends up with the right state.
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.
 - **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.
 - **No consistency across collections.** Each collection is synchronized on its own.
