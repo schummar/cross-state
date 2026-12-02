@@ -28,8 +28,7 @@ export type CollectionUpMessage =
   | [op: 'pull', key: string, ids: unknown[]]
   /**
    * `conditional`: Only apply the change if the item still has `baseVersion` - whatever the write policy of the server is.
-   * `basedOn`: The change was made on top of an earlier change of the same client to the same item, which was not confirmed yet.
-   * Where versions are checked, the item has to be as that change has left it.
+   * A client has at most one unconfirmed change per item on its way, so `baseVersion` is always a version that the server has assigned.
    */
   | [
       op: 'put',
@@ -37,7 +36,6 @@ export type CollectionUpMessage =
       item: unknown,
       baseVersion: number | null,
       conditional?: boolean,
-      basedOn?: MutationId | null,
     ]
   | [
       op: 'delete',
@@ -45,7 +43,6 @@ export type CollectionUpMessage =
       id: unknown,
       baseVersion: number | null,
       conditional?: boolean,
-      basedOn?: MutationId | null,
     ];
 
 export type CollectionDownMessage =

@@ -157,7 +157,8 @@ describe.each([
     const query = peer.client.getQuery({});
     using _ = query.subscribe(() => undefined);
 
-    expect(peer.client.pending).toHaveLength(4);
+    // The two changes to item 1 have become one
+    expect(peer.client.pending).toHaveLength(3);
     await vi.waitFor(() => expect(ids(query.get().items)).toEqual(['1', '3', '4']));
     expect(peer.client.getItem('1')?.subject).toBe('Offline 2');
     expect(context.store.get('1')?.item.subject).toBe('Hello 1');
@@ -170,7 +171,7 @@ describe.each([
     await vi.waitFor(() => expect(peer.client.pending).toEqual([]));
     await vi.waitFor(() => expect(query.get().status).toBe('synced'));
 
-    expect(peer.sentOps('put', 'delete').map((x: any) => x[1][1])).toEqual([1, 2, 3, 4, 1]);
+    expect(peer.sentOps('put', 'delete').map((x: any) => x[1][1])).toEqual([1, 2, 3, 1]);
     expect(context.store.get('1')?.item.subject).toBe('Offline 3');
     expect(context.store.get('4')).not.toBe(null);
     expect(context.store.get('2')).toBe(null);

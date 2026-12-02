@@ -85,6 +85,14 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    * @default { seconds: 10 }
    */
   conditionalAfter?: Duration;
+  /**
+   * Wait this long after the last change to an item before it is sent. Changes to the same item that are made in the meantime are merged into one.
+   * `maxWait` limits how long a steady stream of changes can hold it back.
+   * Independent of this, changes to an item that is still waiting for the confirmation of an earlier change are merged as well.
+   * They are sent right away when the visibility of the page changes or the page is left - or when you call `client.flushWrites()`.
+   * @default 0
+   */
+  writeDebounce?: Duration | { wait: Duration; maxWait?: Duration };
   /** Prefix for all storage keys
    * @default `cross-state:collection:${domain}:`
    */
@@ -158,9 +166,14 @@ interface PendingMutation<TCollection extends Collection> extends StoredMutation
   /** simpleHash of the item's id */
   key: string;
   id: GetIdType<TCollection>;
+  /** On its way to the server over the current connection */
   sent: boolean;
-  resolve?: () => void;
-  reject?: (error: unknown) => void;
+  /** Has been sent at some point, so the server might know it. It has to stay as it is. */
+  tried: boolean;
+  /** Not sent before this time, so that further changes to the item can be merged into it */
+  readyAt: number;
+  /** One per call that has been merged into this change */
+  settle: { resolve: () => void; reject: (error: unknown) => void }[];
 }
 
 export class CollQuery<TCollection extends Collection> extends Store<QueryState<TCollection>> {
@@ -247,6 +260,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** The epoch that all known versions belong to */
   protected epoch?: string;
   protected nextMutation = 1;
+  /** Highest number of an own change that has been sent */
+  protected lastSent = 0;
+  protected flushTimer?: ReturnType<typeof setTimeout>;
   protected cancels: (() => void)[] = [];
   protected q: Queue = queue();
   /** Incremented whenever confirmed items change in a way that the kept fingerprints of queries do not follow. That makes them invalid. */
@@ -266,6 +282,20 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const { collection, connection } = options;
     this.isConnected = new Store(connection.isConnected);
     this.memoryRetention = calcDuration(options.memoryRetention ?? { minutes: 5 });
+
+    // Changes that are held back should not wait any longer when the user turns away: The page might never come back.
+    const onLeave = () => this.flushWrites();
+    const page = globalThis as {
+      document?: Pick<Document, 'addEventListener' | 'removeEventListener'>;
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    page.document?.addEventListener?.('visibilitychange', onLeave);
+    page.addEventListener?.('pagehide', onLeave);
+    this.cancels.push(() => {
+      page.document?.removeEventListener?.('visibilitychange', onLeave);
+      page.removeEventListener?.('pagehide', onLeave);
+    });
 
     this.cancels.push(
       connection.onMessage(collection.domain, (message) => {
@@ -353,6 +383,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   dispose(): void {
     this.disposed = true;
     clearTimeout(this.releaseTimer);
+    clearTimeout(this.flushTimer);
     // Let another client take over the storage
     this.releaseLock?.();
 
@@ -862,23 +893,22 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         if (op === 'ack') {
           const v = message[2];
 
-          // Changes that were made on top of this one can now say which version they are based on.
-          // That is understood by every server, also by one that has not seen this change being made.
-          for (const later of this.outbox) {
-            if (later.basedOn?.[0] === clientId && later.basedOn[1] === n) {
-              if (mutation.type === 'delete') {
-                later.baseVersion = null;
-                later.basedOn = undefined;
-              } else if (v !== null) {
-                later.baseVersion = v;
-                later.basedOn = undefined;
-              }
+          // What was changed on top of this one has been waiting. Now it is known which version it builds on.
+          const next = this.outbox.find((later) => later.key === mutation.key);
 
-              this.persistMutation(later);
+          if (next && !next.tried) {
+            if (mutation.type === 'delete') {
+              next.baseVersion = null;
+              this.persistMutation(next);
+            } else if (v !== null) {
+              next.baseVersion = v;
+              this.persistMutation(next);
             }
           }
 
-          mutation.resolve?.();
+          for (const { resolve } of mutation.settle) {
+            resolve();
+          }
         } else {
           const rejection: CollectionRejection<TCollection> = {
             type: mutation.type,
@@ -888,9 +918,16 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
             message: message[3],
           };
 
-          mutation.reject?.(new CollectionRejectError(rejection));
+          const error = new CollectionRejectError(rejection);
+
+          for (const { reject } of mutation.settle) {
+            reject(error);
+          }
+
           this.options.onReject?.(rejection);
         }
+
+        this.flushOutbox();
         break;
       }
 
@@ -1105,41 +1142,84 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     payload: unknown,
   ): Promise<void> {
     const key = simpleHash(id);
-    // If the item already has a pending change, this one is made on top of it - not on top of what the server has confirmed
-    const previous = this.outbox.findLast((pending) => pending.key === key);
-
-    const mutation: PendingMutation<TCollection> = {
-      clientId: this.clientId,
-      n: this.nextMutation++,
-      t: Date.now(),
-      type,
-      payload,
-      baseVersion: this.base.get(key)?.v ?? null,
-      ...(previous ? { basedOn: [previous.clientId, previous.n] as [string, number] } : {}),
-      key,
-      id,
-      sent: false,
-    };
+    const now = Date.now();
+    const { wait, maxWait } = this.writeDebounce;
 
     const promise = new Promise<void>((resolve, reject) => {
-      mutation.resolve = resolve;
-      mutation.reject = reject;
+      const last = this.outbox.findLast((pending) => pending.key === key);
+
+      if (last && !last.tried) {
+        // The server has not seen the last change to this item yet, so it simply becomes this one.
+        // It keeps its base version and age: What the user has seen dates from then.
+        last.type = type;
+        last.payload = payload;
+        last.readyAt = Math.min(now + wait, last.t + maxWait);
+        last.settle.push({ resolve, reject });
+        this.persistMutation(last);
+        return;
+      }
+
+      this.outbox.push({
+        clientId: this.clientId,
+        n: this.nextMutation++,
+        t: now,
+        type,
+        payload,
+        baseVersion: this.base.get(key)?.v ?? null,
+        key,
+        id,
+        sent: false,
+        tried: false,
+        readyAt: now + Math.min(wait, maxWait),
+        settle: [{ resolve, reject }],
+      });
     });
     // Callers are free to ignore the result
     promise.catch(() => undefined);
 
-    this.outbox.push(mutation);
     this.overlay.set(key, type === 'put' ? (payload as GetParam<TCollection, 'item'>) : null);
     this.localOrder = undefined;
     this.hasPendingChanges.set(true);
-    this.persistMutation(mutation);
+    this.persistMutation(this.outbox.findLast((pending) => pending.key === key)!);
     this.changed(key);
     this.flushOutbox();
 
     return promise;
   }
 
+  /**
+   * Send changes now that are held back by `writeDebounce`. Happens on its own when the visibility of the page changes or the page is left.
+   * A change that waits for the confirmation of an earlier change to the same item still has to wait for that.
+   */
+  flushWrites(): void {
+    for (const mutation of this.outbox) {
+      mutation.readyAt = 0;
+    }
+
+    this.flushOutbox();
+  }
+
+  protected get writeDebounce(): { wait: number; maxWait: number } {
+    const option = this.options.writeDebounce ?? 0;
+
+    if (typeof option === 'object' && 'wait' in option) {
+      return {
+        wait: calcDuration(option.wait),
+        maxWait: option.maxWait === undefined ? Infinity : calcDuration(option.maxWait),
+      };
+    }
+
+    return { wait: calcDuration(option), maxWait: Infinity };
+  }
+
+  /**
+   * Send what can be sent. Per item only one change is on its way at a time:
+   * The next one waits for the confirmation, so it can say which version it builds on. Changes to different items don't wait for each other.
+   */
   protected flushOutbox(): void {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+
     if (!this.canSend()) {
       return;
     }
@@ -1147,35 +1227,75 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const messages: CollectionUpMessage[] = [];
     const conditionalAfter = calcDuration(this.options.conditionalAfter ?? { seconds: 10 });
     const now = Date.now();
+    const busy = new Set<string>();
+    let nextReady = Infinity;
+    // Changes that the server might know already go first and keep their number, so it can recognize them
+    const candidates = [
+      ...this.outbox.filter((mutation) => mutation.tried),
+      ...this.outbox.filter((mutation) => !mutation.tried),
+    ];
 
-    for (const mutation of this.outbox) {
-      if (!mutation.sent) {
-        mutation.sent = true;
-        // The age counts from when the change was made, not from an earlier attempt to send it
-        const conditional = now - mutation.t >= conditionalAfter;
-
-        const message: unknown[] = [
-          mutation.type,
-          [mutation.clientId, mutation.n],
-          mutation.payload,
-          mutation.baseVersion,
-        ];
-
-        if (conditional || mutation.basedOn) {
-          message.push(conditional);
-        }
-
-        if (mutation.basedOn) {
-          message.push(mutation.basedOn);
-        }
-
-        messages.push(message as CollectionUpMessage);
+    for (const mutation of candidates) {
+      if (busy.has(mutation.key)) {
+        continue;
       }
+
+      busy.add(mutation.key);
+
+      if (mutation.sent) {
+        continue;
+      }
+
+      if (!mutation.tried && mutation.readyAt > now) {
+        nextReady = Math.min(nextReady, mutation.readyAt);
+        continue;
+      }
+
+      if (!mutation.tried && (mutation.clientId !== this.clientId || mutation.n < this.lastSent)) {
+        // The server tells resent changes by their number, so numbers have to go up in the order of sending
+        this.renumber(mutation);
+      }
+
+      if (mutation.clientId === this.clientId) {
+        this.lastSent = Math.max(this.lastSent, mutation.n);
+      }
+
+      mutation.sent = true;
+      mutation.tried = true;
+      // The age counts from when the change was made, not from an earlier attempt to send it
+      const conditional = now - mutation.t >= conditionalAfter;
+
+      const message: unknown[] = [
+        mutation.type,
+        [mutation.clientId, mutation.n],
+        mutation.payload,
+        mutation.baseVersion,
+      ];
+
+      if (conditional) {
+        message.push(conditional);
+      }
+
+      messages.push(message as CollectionUpMessage);
+    }
+
+    if (nextReady < Infinity) {
+      this.flushTimer = setTimeout(() => this.flushOutbox(), nextReady - now);
     }
 
     if (messages.length > 0) {
       this.send(messages);
     }
+  }
+
+  protected renumber(mutation: PendingMutation<TCollection>): void {
+    if (this.options.persistPending) {
+      this.storage?.setMutation(mutation, true);
+    }
+
+    mutation.clientId = this.clientId;
+    mutation.n = this.nextMutation++;
+    this.persistMutation(mutation);
   }
 
   protected rebuildOverlay(): void {
@@ -1652,16 +1772,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return;
     }
 
-    const { clientId, n, t, type, payload, baseVersion, basedOn } = mutation;
-    this.storage?.setMutation({
-      clientId,
-      n,
-      t,
-      type,
-      payload,
-      baseVersion,
-      ...(basedOn ? { basedOn } : {}),
-    });
+    const { clientId, n, t, type, payload, baseVersion } = mutation;
+    this.storage?.setMutation({ clientId, n, t, type, payload, baseVersion });
   }
 
   protected persistMeta(): void {
@@ -1895,8 +2007,28 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           : mutation.payload
       ) as GetIdType<TCollection>;
 
-      return { ...mutation, id, key: simpleHash(id), sent: false };
+      return {
+        ...mutation,
+        id,
+        key: simpleHash(id),
+        sent: false,
+        // An earlier session might have sent it
+        tried: true,
+        readyAt: 0,
+        settle: [],
+      };
     });
+
+    // Except for what came after the first change to an item: That has been waiting for its confirmation.
+    const seen = new Set<string>();
+
+    for (const mutation of restored) {
+      if (seen.has(mutation.key)) {
+        mutation.tried = false;
+      }
+
+      seen.add(mutation.key);
+    }
 
     this.outbox = [...restored, ...this.outbox];
     this.hasPendingChanges.set(this.outbox.length > 0);

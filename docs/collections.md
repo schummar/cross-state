@@ -319,6 +319,30 @@ createClientCollection({ collection: todos, connection, conditionalAfter: { minu
 - `0` makes every change conditional, `Infinity` none.
 - With the write policy `rejectStale` every change is conditional anyway.
 
+### One change per item at a time
+
+A client sends a change to an item only when its previous change to that item has been confirmed. Changes to different items do not wait for each other.
+
+- What you change while a change is on its way is **merged**: three more edits to the item become one write with the last content. Every `put` and `delete` still returns its own promise; they all settle with the merged write.
+- The same happens to changes that are made offline: per item one write is sent on reconnect.
+- The item shows the latest content locally right away, as always. Only other clients see quick successive edits one round trip later, and possibly not every step in between.
+
+For input that changes with every keystroke, hold changes back a little so they are merged before the first one is sent:
+
+```ts
+createClientCollection({ collection: todos, connection, writeDebounce: 300 });
+// or with a limit for a steady stream of changes
+createClientCollection({
+  collection: todos,
+  connection,
+  writeDebounce: { wait: 300, maxWait: { seconds: 2 } },
+});
+```
+
+Held back changes are sent right away when the visibility of the page changes (the user switches tabs or minimizes the window) or the page is left, and when you call `client.flushWrites()`.
+
+A change that is held back counts as pending: `hasPendingChanges` is true, and a reload drops it unless `persistPending` is set. The default is no delay.
+
 ### Write policies
 
 By default, the last write that reaches the server wins. With `rejectStale`, a write is refused with `'conflict'` if the item has changed since the client has last seen it:
@@ -327,7 +351,7 @@ By default, the last write that reaches the server wins. With `rejectStale`, a w
 new ServerCollection({ collection: todos, store, writePolicy: 'rejectStale' });
 ```
 
-With `rejectStale`, a client can still edit the same item several times in a row without waiting for confirmations: each edit tells the server which of its own pending edits it builds on, and is accepted if the item is as that edit has left it. If the earlier edit is rejected, the ones that build on it are rejected as well.
+Editing the same item several times in a row works with `rejectStale` too, because a client only has one change per item on its way - see [One change per item at a time](#one-change-per-item-at-a-time).
 
 Under both policies, a write that would not change anything is confirmed without doing anything: no new version, no message to other clients. That is what makes it safe to send a change again when its confirmation got lost - also to another server, and also under `rejectStale`.
 
