@@ -1,5 +1,5 @@
+import { decodeFromString, encodeToString } from '@collection/codec';
 import type { Cursor } from '@collection/protocol';
-import { fromExtendedJsonString, toExtendedJsonString } from '@lib/extendedJson';
 import isPromise from '@lib/isPromise';
 import type { MaybePromise } from '@lib/maybePromise';
 import { queue, type Queue } from '@lib/queue';
@@ -131,7 +131,7 @@ export class ClientStorage {
 
   protected parse<T>(key: string, value: string): T | undefined {
     try {
-      return fromExtendedJsonString(value) as T;
+      return decodeFromString(value) as T;
     } catch (error) {
       console.error(`Failed to load "${key}" from storage:`, error);
       return undefined;
@@ -381,7 +381,7 @@ export class ClientStorage {
 
         try {
           // Last, so positions never get ahead of the items they vouch for
-          entries.push([`${this.prefix}meta`, toExtendedJsonString(getMeta())]);
+          entries.push([`${this.prefix}meta`, encodeToString(getMeta())]);
         } catch (error) {
           console.error(`Failed to write "${this.prefix}meta" to storage:`, error);
         }
@@ -421,7 +421,7 @@ export class ClientStorage {
     try {
       // Re-insert, so the order of writes is kept
       this.pending.delete(this.prefix + key);
-      this.pending.set(this.prefix + key, value === undefined ? null : toExtendedJsonString(value));
+      this.pending.set(this.prefix + key, value === undefined ? null : encodeToString(value));
     } catch (error) {
       console.error(`Failed to write "${this.prefix + key}" to storage:`, error);
       return;

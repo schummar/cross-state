@@ -282,7 +282,7 @@ describe('limits', () => {
     await settle();
 
     peer.link.client.send('email', [
-      ['put', ['x', 1], { ...createEmail(1), modifiedOn: { __bigint: 'not a number' } }, null],
+      ['put', ['x', 1], { ...createEmail(1), modifiedOn: '~nnot a number' }, null],
     ] as any);
     await settle();
 

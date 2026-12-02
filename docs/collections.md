@@ -734,7 +734,7 @@ class MyClientConnection extends ClientConnection {
 
 The server side is the same with `ServerConnection`: call `this.receive(domain, messages)` for incoming messages, implement `send`, set `this.user`, and call `this.notifyClose()` when the connection ends. A server connection stands for one session - after a reconnect, create a new one.
 
-The encoding marks special values with the keys `__date`, `__map`, `__set` and `__bigint`. Items must not use these as field names.
+The encoding is compact and can't be confused with your data: a date travels as a string like `"~d1767225600000"`, and a string or field name of yours that happens to start with `~` is escaped. The client's storage uses the same encoding.
 
 ### Testing
 
