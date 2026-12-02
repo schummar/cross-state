@@ -1,4 +1,5 @@
 import { createEmail, settle, setup, sortById, type Email, type Peer } from './fixtures';
+import { calcDigest } from '@collection/digest';
 import { matchesFilter, type Filter } from '@collection/filter';
 import seedrandom from 'seedrandom';
 import { describe, expect, test } from 'vite-plus/test';
@@ -105,6 +106,27 @@ async function simulate(seed: string, steps: number, serverOptions = {}, slowSto
   const expected = (query: Filter<Email>) =>
     sortById(listNow(query, null).map((record) => record.item));
 
+  // Fingerprints that the server has kept up to date are what reading the store would give
+  const server = context.server as any;
+  const mode = server.options.verify ?? 'version';
+
+  for (const subscription of server.subscriptions.values()) {
+    if (subscription.digest) {
+      const fresh = calcDigest(
+        mode,
+        listNow(subscription.query, null).map((record) => ({
+          key: JSON.stringify(record.item.id),
+          v: record.v,
+          item: record.item,
+        })),
+      );
+      expect(
+        [mode, subscription.digest.count, subscription.digest.toString()],
+        `seed ${seed}, kept fingerprint of the server for ${JSON.stringify(subscription.query)}`,
+      ).toEqual(fresh);
+    }
+  }
+
   for (const [index, actor] of actors.entries()) {
     expect(actor.peer.client.pending, `seed ${seed}, client ${index}: pending`).toEqual([]);
 
@@ -119,6 +141,21 @@ async function simulate(seed: string, steps: number, serverOptions = {}, slowSto
         sortById(state.items as Email[]),
         `seed ${seed}, client ${index}, query ${JSON.stringify(query)}`,
       ).toEqual(expected(query));
+    }
+
+    // Fingerprints that the client has kept up to date are what going through its items would give
+    const client = actor.peer.client as any;
+
+    for (const collQuery of client.queries.values()) {
+      const kept = collQuery.digest;
+
+      if (kept && kept.revision === client.digestRevision) {
+        const fresh = calcDigest(kept.mode, Array.from(client.entries(collQuery)));
+        expect(
+          [kept.mode, kept.accumulator.count, kept.accumulator.toString()],
+          `seed ${seed}, client ${index}, kept fingerprint of ${JSON.stringify(collQuery.query)}`,
+        ).toEqual(fresh);
+      }
     }
 
     // Whatever the client holds for active queries is what the server would return

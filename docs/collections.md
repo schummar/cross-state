@@ -508,7 +508,7 @@ Tabs of one browser share the storage. To keep them from overwriting each other'
 
 - The first tab is in charge of the storage. All other tabs read from it and work normally - live, with optimistic writes - but nothing they do is persisted.
 - When the tab in charge is closed, another one takes over: it stores its own state, picks up what the storage has in addition for the queries it shows, and - with `persistPending` - sends pending changes that the closed tab had not got through.
-- A pending change that was made offline in a tab that is not in charge is lost if that tab is closed before it reconnects or takes over. `client.isPersisting` (a store) tells whether a client is the one in charge.
+- By default pending changes are not persisted anyway, so there is nothing more to it. With `persistPending`, only the tab in charge persists them: a pending change of another tab is lost if that tab is closed before it reconnects or takes over. `client.isPersisting` (a store) tells whether a client is the one in charge.
 
 Pass `locks: false` if there only ever is one client per storage.
 
@@ -541,7 +541,7 @@ todoClient.resync(); // client: revalidate all active queries now
 createClientCollection({ collection: todos, connection, verifyInterval: { minutes: 10 } }); // periodically
 ```
 
-A revalidation of a consistent state costs one round trip and transfers no items.
+A revalidation of a consistent state costs one round trip and transfers no items. It is the only thing that makes the server read all ids and versions of a query from its store: ordinary comparisons after a reconnect use a fingerprint that the server keeps up to date itself, which by nature does not contain what the server has not noticed.
 
 By default the fingerprint covers ids and versions. That finds outside inserts and deletes. To also find outside edits that did not change an item's version, let it cover the content:
 
@@ -732,6 +732,8 @@ A store that notices changes itself - whoever made them - can report them throug
 1. _Changelog._ Each node keeps its latest changes in memory. If the client's cursor is within that range, the node knows exactly what the client has missed - including removals - without touching the store.
 2. _Delta._ Otherwise the store is asked for all matching items with a version above the cursor.
 3. _Digest._ What a delta can not show is what is gone. So the server adds a fingerprint - count and hash - of the ids and versions of all matching items. The client computes the same over its own. If they are equal, it is done. If not, the client sends one hash per bucket of its items, the server answers with the contents of the buckets that differ, and the client fetches or removes exactly those items. Even for a million items that stays below 100 kB in two round trips, when only a few items differ.
+
+   Both sides keep the fingerprint of a query up to date as changes arrive, instead of working it out each time: adding and removing an item is a single xor. So a comparison usually costs nothing but the message.
 
 Because step 3 compares what is actually there, nothing has to be remembered about deleted items.
 

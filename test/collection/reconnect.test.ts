@@ -417,6 +417,36 @@ describe('fingerprints are kept up to date by the server', () => {
     expect(await reconnect(() => server.put(createEmail(30)))).toEqual({ scans: 0, reconciled: 0 });
   });
 
+  test('the client keeps its fingerprint up to date as well', async () => {
+    const { createPeer, server } = setup({ server: { changelogSize: 0 } });
+    const peer = createPeer();
+    const query = peer.client.getQuery({});
+    using _ = query.subscribe(() => undefined);
+    await settle();
+
+    // Count how often the client goes through its items
+    const entries = vi.spyOn(peer.client as any, 'entries');
+
+    for (let round = 0; round < 3; round++) {
+      await server.put(createEmail(1, { subject: `Live ${round}` }));
+      await server.delete(String(40 + round));
+      await settle();
+      peer.link.disconnect();
+      await server.put(createEmail(40 + round + 1));
+      await server.put(createEmail(2, { subject: `Offline ${round}` }));
+      peer.link.connect();
+      await settle();
+
+      expect(query.get().status).toBe('synced');
+    }
+
+    // Three comparisons after long gaps - and the items were never walked through
+    expect(peer.receivedOps('init').filter((message) => message[3] !== null)).toHaveLength(4);
+    expect(entries).not.toHaveBeenCalled();
+    expect(peer.sentOps('reconcile')).toEqual([]);
+    expect(ids(query.get().items)).toEqual(['1', '2', '3', '43']);
+  });
+
   test('an explicit revalidation still reads the store, so changes behind the back of the server are found', async () => {
     const { createPeer, server, store } = setup({ server: { changelogSize: 0 } });
     const peer = createPeer();

@@ -87,7 +87,7 @@ describe.each([
 
     // Starts where the storage left off - and has the server compare what the storage had
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], 'cached'],
     ]);
     expect(peer.receivedOps('update')).toHaveLength(2);
     expect(peer.sentOps('reconcile')).toHaveLength(1);

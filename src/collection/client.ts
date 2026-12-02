@@ -11,10 +11,11 @@ import { type ClientConnection } from '@collection/connection';
 import {
   bucketIndex,
   calcBuckets,
-  calcDigest,
   chooseBucketCount,
   contentHash,
+  DigestAccumulator,
   digestEquals,
+  entryHash,
   type DigestEntry,
 } from '@collection/digest';
 import { matchesUntyped, type FilterInput } from '@collection/filter';
@@ -122,6 +123,13 @@ export interface QueryState<TCollection extends Collection> {
   error?: string;
 }
 
+/**
+ * How a query is compared with the server:
+ * - true: The server works out its fingerprint from the store - finds everything, also what the server has not noticed.
+ * - 'cached': The server may use the fingerprint it keeps up to date. Enough when only our own state is in doubt.
+ */
+type Verify = boolean | 'cached';
+
 /** Version of items that have to be confirmed by the server again */
 const UNKNOWN_VERSION = -1;
 
@@ -167,7 +175,7 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   loaded = false;
   loading = false;
   /** Start to sync as soon as the items have been read from the storage */
-  enableAfterLoad?: { verify: boolean };
+  enableAfterLoad?: { verify: Verify };
   /** The items in memory have been confirmed by the server at the position of the cursor - and kept up to date since. */
   verified = false;
   /** The items came from the storage: The next sync has to compare them with the server. */
@@ -179,6 +187,11 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   idList?: Set<string>;
   /** Items were added from the storage while the query was being synced: The result of that sync does not cover them. */
   verifyAgain = false;
+  /**
+   * Fingerprint of the server confirmed items that match the query, kept up to date with the changes that arrive.
+   * Only valid as long as `revision` is the client's current one.
+   */
+  digest?: { mode: DigestMode; accumulator: DigestAccumulator; revision: number };
 
   constructor(
     public readonly client: ClientCollection<TCollection>,
@@ -236,6 +249,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   protected nextMutation = 1;
   protected cancels: (() => void)[] = [];
   protected q: Queue = queue();
+  /** Incremented whenever confirmed items change in a way that the kept fingerprints of queries do not follow. That makes them invalid. */
+  protected digestRevision = 0;
   protected inFlight = 0;
   protected dirty: Set<CollQuery<TCollection>> = new Set();
   protected nextOrder = 0;
@@ -493,19 +508,29 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     return this.loaded && this.options.connection.isConnected;
   }
 
-  protected enable(collQuery: CollQuery<TCollection>, verify = false, silent = false): void {
+  protected enable(
+    collQuery: CollQuery<TCollection>,
+    verify: Verify = false,
+    silent = false,
+  ): void {
     if (!this.canSend()) {
       return;
     }
 
     if (!this.ensureLoaded(collQuery)) {
       // Continues when the storage has answered
-      collQuery.enableAfterLoad = { verify: verify || !!collQuery.enableAfterLoad?.verify };
+      const earlier = collQuery.enableAfterLoad?.verify ?? false;
+      collQuery.enableAfterLoad = {
+        verify: verify === true || earlier === true || verify || earlier,
+      };
       return;
     }
 
     let { cursor } = collQuery;
-    verify ||= collQuery.needsVerify;
+    if (!verify && collQuery.needsVerify) {
+      // Our own state is in doubt, not the server's: A fingerprint that the server keeps up to date is good enough.
+      verify = 'cached';
+    }
 
     if (!cursor && this.epoch !== undefined) {
       // Nothing is known about the query as a whole, but maybe about some of its items.
@@ -523,7 +548,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
       if (latest >= 0) {
         cursor = [this.epoch, latest];
-        verify = true;
+        verify ||= 'cached';
       }
     }
 
@@ -640,7 +665,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.touch(collQuery);
 
     if (collQuery.needsVerify && collQuery.isActive()) {
-      this.enable(collQuery, true);
+      this.enable(collQuery, 'cached');
     }
   }
 
@@ -763,13 +788,25 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
         if (digest) {
           const [mode, count] = digest;
-          const entries = Array.from(this.entries(collQuery));
+          let local = this.currentDigest(collQuery, mode);
 
-          if (!digestEquals(digest, calcDigest(mode, entries))) {
-            // Something is off. Find out what, by comparing smaller parts.
-            const bucketCount = chooseBucketCount(Math.max(count, entries.length));
-            this.send([['reconcile', wireKey, calcBuckets(mode, entries, bucketCount).hashes]]);
-            return;
+          if (!local || !digestEquals(digest, [mode, local.count, local.toString()])) {
+            // Either we have no fingerprint yet, or it does not fit. Go through the items - which also tells whether ours was wrong.
+            const entries = Array.from(this.entries(collQuery));
+            local = new DigestAccumulator();
+
+            for (const entry of entries) {
+              local.add(entryHash(mode, entry));
+            }
+
+            collQuery.digest = { mode, accumulator: local, revision: this.digestRevision };
+
+            if (!digestEquals(digest, [mode, local.count, local.toString()])) {
+              // Something is off. Find out what, by comparing smaller parts.
+              const bucketCount = chooseBucketCount(Math.max(count, entries.length));
+              this.send([['reconcile', wireKey, calcBuckets(mode, entries, bucketCount).hashes]]);
+              return;
+            }
           }
         }
 
@@ -865,6 +902,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     for (const [key, record] of this.base) {
       record.v = UNKNOWN_VERSION;
+      this.digestRevision++;
       record.stored = this.storage?.writable;
       this.storage?.setItem(key, { item: record.item, v: record.v });
     }
@@ -900,6 +938,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       order: current?.order ?? this.nextOrder++,
       stored: this.storage?.writable,
     });
+    this.updateDigests(key, current, { item, v });
     this.tombstones.delete(key);
     this.storage?.setItem(key, { item, v });
     this.noteStored(key, item);
@@ -932,7 +971,43 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     }
 
     this.base.delete(key);
+    this.updateDigests(key, current, undefined);
     this.changed(key);
+  }
+
+  /** @returns the fingerprint that is kept for the query - if there is one that can be trusted */
+  protected currentDigest(
+    collQuery: CollQuery<TCollection>,
+    mode: DigestMode,
+  ): DigestAccumulator | undefined {
+    const { digest } = collQuery;
+
+    return digest?.mode === mode && digest.revision === this.digestRevision
+      ? digest.accumulator
+      : undefined;
+  }
+
+  /** A server confirmed item has changed in the usual way: Fingerprints follow, instead of being worked out again. */
+  protected updateDigests(
+    key: string,
+    before: { item: GetParam<TCollection, 'item'>; v: number } | undefined,
+    after: { item: GetParam<TCollection, 'item'>; v: number } | undefined,
+  ): void {
+    for (const collQuery of this.queries.values()) {
+      const { digest } = collQuery;
+
+      if (!digest || digest.revision !== this.digestRevision) {
+        continue;
+      }
+
+      if (before && matchesUntyped(before.item, collQuery.query)) {
+        digest.accumulator.remove(entryHash(digest.mode, { key, v: before.v, item: before.item }));
+      }
+
+      if (after && matchesUntyped(after.item, collQuery.query)) {
+        digest.accumulator.add(entryHash(digest.mode, { key, v: after.v, item: after.item }));
+      }
+    }
   }
 
   protected applyDiff(
@@ -1268,6 +1343,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         if (!this.overlay.has(key) && !retained.some((members) => members.has(key))) {
           // Nothing is written: The stored copy stays as it is
           this.base.delete(key);
+          this.digestRevision++;
         }
       }
 
@@ -1422,6 +1498,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       this.base.set(key, { item, v: stored.v, order: this.nextOrder++, stored: true });
+      this.digestRevision++;
       this.changed(key);
 
       // Queries that are connected to the server don't expect items to appear out of nowhere
@@ -1439,7 +1516,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         if (collQuery.isSyncing) {
           collQuery.verifyAgain = true;
         } else if (collQuery.wireKey && collQuery.isActive()) {
-          this.enable(collQuery, true);
+          this.enable(collQuery, 'cached');
         }
       }
     };
@@ -1653,6 +1730,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
               v: stored.v,
               stored: true,
             });
+            this.digestRevision++;
             this.changed(key);
           } else if (
             !stored &&
@@ -1661,6 +1739,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           ) {
             // The storage would have it, if it still existed
             this.base.delete(key);
+            this.digestRevision++;
             this.changed(key);
           } else {
             record.stored = true;
@@ -1711,7 +1790,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
               collQuery.needsVerify = true;
 
               if (collQuery.wireKey) {
-                this.enable(collQuery, true);
+                this.enable(collQuery, 'cached');
               }
             }
           }

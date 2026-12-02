@@ -59,7 +59,8 @@ describe('cost of a change on the client', () => {
     expect(queries[50]!.get().items[0]?.subject).toBe('Updated');
     // 101 queries on the client. On the server 101 distinct queries, each checked against the new state
     // and - unless that matched - against the old one. Nothing depends on the 5000 items.
-    expect(evaluations.mock.calls.length).toBeLessThan(350);
+    // Both sides also keep the fingerprint of each query up to date, which looks at the old and the new state.
+    expect(evaluations.mock.calls.length).toBeLessThan(600);
 
     for (const cancel of cancels) {
       cancel();

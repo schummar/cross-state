@@ -387,7 +387,7 @@ describe('freeing memory with persistence', () => {
 
     // The server only had to confirm: It continues from where the query was, and compares fingerprints
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), { userId: '1' }, context.server.cursor, true],
+      ['enable', expect.any(String), { userId: '1' }, context.server.cursor, 'cached'],
     ]);
     expect(peer.receivedOps('update')).toEqual([]);
     expect(peer.sentOps('reconcile')).toEqual([]);
@@ -492,7 +492,7 @@ describe('freeing memory with persistence', () => {
     await tick();
 
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], 'cached'],
     ]);
     expect(query.get().status).toBe('synced');
     expect(ids(query.get().items)).toEqual(['1', '3', '4']);
@@ -598,7 +598,7 @@ describe('freeing memory with persistence', () => {
 
     // It starts at the latest item it has, and lets the server compare what it could not know
     expect(peer.sentOps('enable')).toEqual([
-      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], true],
+      ['enable', expect.any(String), {}, [context.server.cursor[0], 3], 'cached'],
     ]);
     expect(peer.sentOps('pull')).toEqual([['pull', expect.any(String), ['2']]]);
     expect(peer.receivedOps('update').map((message: any) => message[1].id)).toEqual(['4', '2']);
