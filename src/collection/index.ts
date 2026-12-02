@@ -25,6 +25,7 @@ export * from '@collection/filterSchema';
 export * from '@collection/inMemoryStore';
 export * from '@collection/server';
 export * from '@collection/store';
+export * from '@collection/tabConnection';
 export * from '@collection/websocketClientConnection';
 export * from '@collection/websocketServerConnection';
 export type { StandardSchemaV1 } from '@collection/standardSchema';

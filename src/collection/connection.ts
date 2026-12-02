@@ -61,6 +61,15 @@ export abstract class ClientConnection extends Connection<
     });
   }
 
+  /** Whether the server can be reached. Differs from `isConnected` for connections that go through something in between - like another tab. */
+  get isUpstreamConnected(): boolean {
+    return this.connected;
+  }
+
+  onUpstreamStatus(listener: (isConnected: boolean) => void): DisposableCancel {
+    return this.onStatus(listener);
+  }
+
   protected setConnected(connected: boolean): void {
     if (this.connected === connected) {
       return;

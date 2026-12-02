@@ -554,7 +554,39 @@ Then the query is revalidated: the server sends what is newer than the newest it
 
 ### Several tabs
 
-Tabs of one browser share the storage. To keep them from overwriting each other's data, only one tab writes to it at a time. This is coordinated with the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and needs no setup.
+There are two ways to run several tabs of one browser.
+
+#### One connection for all tabs
+
+Wrap the connection in a `TabConnection`. Then only one tab talks to the server, and the others go through it:
+
+```ts
+import { TabConnection, WebSocketClientConnection } from 'cross-state/collection';
+
+const connection = new TabConnection({
+  connect: () => new WebSocketClientConnection({ url: 'wss://example.com/sync' }),
+});
+
+const todoClient = createClientCollection({ collection: todos, connection, storage });
+```
+
+- One tab is **in charge**: it holds the connection and writes to the storage. `connect` is only called there. The server sees one client per browser, and data is downloaded once, however many tabs show it.
+- The other tabs ask the tab in charge instead of the server. It answers from what it has in memory, keeps the queries of all tabs in sync with the server and passes their changes on. Everything else works as usual in every tab: live queries, optimistic writes, `onReject`.
+- When the tab in charge is closed, another one takes over, connects and continues with what it has - plus what is in the storage. For the remaining tabs that looks like a short reconnect.
+- Browsers slow down tabs in the background and may freeze them. Passing things on is not affected by the slowdown; for the rest, visible tabs remind the tab in charge regularly. If it does not answer anymore, a visible tab takes over (`timeout`, default 10 seconds).
+- `client.isConnected` tells in every tab whether the server can be reached. `connection.isLeader` and `client.isPersisting` tell whether a tab is the one in charge.
+- Tabs with the same `name` share a connection (default: all of an origin). Use different names for different servers or users.
+
+Good to know:
+
+- A pending change of one tab shows in the other tabs when the server has confirmed it, not before.
+- A change that is on its way while the tab in charge changes is sent again by the tab that made it. If the first attempt had reached the server after all, it is recognized as long as the item still is what the change made it. Otherwise it is applied again - or rejected as a conflict where versions are checked.
+- The tab in charge keeps the items of all tabs' queries in memory.
+- It needs the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and `BroadcastChannel`. Where they are missing, every tab simply uses its own connection.
+
+#### One connection per tab
+
+Without `TabConnection`, every tab has its own connection and only the storage is shared. To keep tabs from overwriting each other's data, only one of them writes to it at a time. This is coordinated with the Web Locks API and needs no setup.
 
 - The first tab is in charge of the storage. All other tabs read from it and work normally - live, with optimistic writes - but nothing they do is persisted.
 - When the tab in charge is closed, another one takes over: it stores its own state, picks up what the storage has in addition for the queries it shows, and - with `persistPending` - sends pending changes that the closed tab had not got through.
@@ -794,7 +826,6 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 ## Current limitations
 
 - **No sorting or limits in queries.** Sort and slice on the client.
-- **No partial updates.** `put` replaces the whole item.
 - **A query whose items are not in memory walks through the whole storage when it is used**, unless it filters by id. Items of other queries are parsed and discarded on the way. There are no indexes for other fields.
 - **A reload is followed by a fingerprint comparison per query**, where a short reconnect would be answered from the changelog. Servers keep the fingerprints of queries that somebody is subscribed to, so this is cheap unless the query is new to the server.
 - **Starting or revalidating a query looks at all items in memory once.** Changes afterwards are cheap, but a client with hundreds of thousands of items in memory and many short-lived queries will notice.

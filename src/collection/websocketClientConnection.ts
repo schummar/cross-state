@@ -83,6 +83,15 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
     }
   }
 
+  /** If the connection is waiting to try again, do it now. */
+  retry(): void {
+    if (this.timer !== undefined && !this.ws && !this.disposed) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.start();
+    }
+  }
+
   /** Close the current socket. The connection will be re-established automatically. */
   reconnect(): void {
     this.ws?.close();

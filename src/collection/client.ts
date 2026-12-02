@@ -36,6 +36,8 @@ import type {
   RejectReason,
 } from '@collection/protocol';
 import { randomId } from '@collection/randomId';
+import { TabConnection } from '@collection/tabConnection';
+import { TabRelay, type TabRelayHost } from '@collection/tabRelay';
 import type { GetIdType, GetParam } from '@collection/types';
 import type { Duration } from '@core/commonTypes';
 import { Store } from '@core/store';
@@ -191,7 +193,14 @@ interface PendingMutation<TCollection extends Collection> extends StoredMutation
   /** Not sent before this time, so that further changes to the item can be merged into it */
   readyAt: number;
   /** One per call that has been merged into this change */
-  settle: { resolve: () => void; reject: (error: unknown) => void }[];
+  settle: {
+    resolve: (v: number | null) => void;
+    reject: (error: unknown) => void;
+    /** The call came from another tab */
+    isRelayed?: boolean;
+  }[];
+  /** Has to be applied conditionally, however old it is */
+  conditional?: boolean;
 }
 
 export class CollQuery<TCollection extends Collection> extends Store<QueryState<TCollection>> {
@@ -280,6 +289,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** The epoch that all known versions belong to */
   protected epoch?: string;
   protected nextMutation = 1;
+  /** Set if the connection is shared with other tabs */
+  protected tabs?: TabConnection;
+  protected relay?: TabRelay<TCollection>;
   /** Highest number of an own change that has been sent */
   protected lastSent = 0;
   protected flushTimer?: ReturnType<typeof setTimeout>;
@@ -300,7 +312,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
-    this.isConnected = new Store(connection.isConnected);
+    this.isConnected = new Store(connection.isUpstreamConnected);
+
+    if (connection instanceof TabConnection) {
+      this.tabs = connection;
+    }
     this.memoryRetention = calcDuration(options.memoryRetention ?? { minutes: 5 });
 
     // Changes that are held back should not wait any longer when the user turns away: The page might never come back.
@@ -318,6 +334,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     });
 
     this.cancels.push(
+      connection.onUpstreamStatus((isConnected) => {
+        this.isConnected.set(isConnected);
+      }),
       connection.onMessage(collection.domain, (message) => {
         this.receive(decodeMessages([message])[0]!);
       }),
@@ -358,7 +377,23 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       const locks =
         options.locks ?? (globalThis.navigator as { locks?: ClientLocks } | undefined)?.locks;
 
-      if (locks) {
+      if (this.tabs) {
+        // The tab that holds the connection is also the one that writes to the storage
+        const { tabs } = this;
+        this.storage.writable = tabs.isLeader;
+        this.isPersisting.set(tabs.isLeader);
+
+        this.cancels.push(
+          tabs.onRole((isLeader) => {
+            if (isLeader) {
+              this.takeOver();
+            } else if (this.storage) {
+              this.storage.writable = false;
+              this.isPersisting.set(false);
+            }
+          }),
+        );
+      } else if (locks) {
         this.storage.writable = false;
         this.isPersisting.set(false);
 
@@ -398,6 +433,51 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       this.loaded = true;
       this.ready = Promise.resolve();
     }
+
+    if (this.tabs) {
+      const relay = (this.relay = new TabRelay(this.tabs, this.relayHost()));
+      this.cancels.push(
+        this.tabs.serve(collection.domain, relay),
+        () => relay.onStop(),
+        // Timers of background tabs hardly run, so a visible tab reminds the one in charge
+        this.tabs.onNudge(() => this.flushOutbox()),
+      );
+    }
+  }
+
+  protected relayHost(): TabRelayHost<TCollection> {
+    return {
+      collection: this.options.collection,
+      epoch: () => this.epoch,
+      watch: (query, onChange) => {
+        const collQuery = this.getQuery(
+          query as FilterInput<GetParam<TCollection, 'item'>, unknown>,
+        );
+        const cancel = collQuery.subscribe(onChange, { runNow: false });
+
+        return {
+          state: () => ({
+            isReady: collQuery.status === 'synced' && !collQuery.isSyncing,
+            cursor: collQuery.cursor,
+            error: collQuery.error,
+          }),
+          entries: () =>
+            this.entries(collQuery) as Iterable<{
+              id: GetIdType<TCollection>;
+              v: number;
+              item: GetParam<TCollection, 'item'>;
+            }>,
+          verify: () => {
+            if (collQuery.isActive()) {
+              this.enable(collQuery, true);
+            }
+          },
+          cancel,
+        };
+      },
+      get: (key) => this.base.get(key),
+      mutate: (type, id, payload, options) => this.enqueue(type, id, payload, options),
+    };
   }
 
   dispose(): void {
@@ -712,8 +792,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   protected online(silent = false): void {
-    this.isConnected.set(true);
-
     if (!this.loaded) {
       return;
     }
@@ -728,7 +806,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   }
 
   protected offline(): void {
-    this.isConnected.set(false);
     this.wire.clear();
     this.tombstones.clear();
 
@@ -970,7 +1047,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           }
 
           for (const { resolve } of mutation.settle) {
-            resolve();
+            resolve(v);
           }
         } else {
           const rejection: CollectionRejection<TCollection> = {
@@ -991,7 +1068,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
             reject(error);
           }
 
-          this.options.onReject?.(rejection);
+          if (mutation.settle.length === 0 || mutation.settle.some((entry) => !entry.isRelayed)) {
+            // Other tabs tell their own applications
+            this.options.onReject?.(rejection);
+          }
         }
 
         this.flushOutbox();
@@ -1075,6 +1155,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.updateDigests(key, current, { item, v });
     this.tombstones.delete(key);
     this.storage?.setItem(key, { item, v });
+    this.relay?.onItemChange(item[this.options.collection.id], current?.item, { item, v }, v);
     this.changed(key);
   }
 
@@ -1102,6 +1183,12 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
     this.base.delete(key);
     this.updateDigests(key, current, undefined);
+    this.relay?.onItemChange(
+      current.item[this.options.collection.id],
+      current.item,
+      undefined,
+      seq,
+    );
     this.changed(key);
   }
 
@@ -1208,12 +1295,29 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     id: GetIdType<TCollection>,
     payload: unknown,
   ): Promise<void> {
+    const promise = this.enqueue(type, id, payload).then(() => undefined);
+    // Callers are free to ignore the result
+    promise.catch(() => undefined);
+    return promise;
+  }
+
+  /**
+   * @param relayed Set for changes of other tabs that go through this one: They say themselves what they are based on.
+   * @returns the version of the item after the change, as far as the server has told
+   */
+  protected enqueue(
+    type: 'put' | 'update' | 'delete',
+    id: GetIdType<TCollection>,
+    payload: unknown,
+    relayed?: { baseVersion: number | null; conditional: boolean },
+  ): Promise<number | null> {
     const key = simpleHash(id);
     const now = Date.now();
     const { wait, maxWait } = this.writeDebounce;
 
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<number | null>((resolve, reject) => {
       const last = this.outbox.findLast((pending) => pending.key === key);
+      const settle = { resolve, reject, isRelayed: relayed !== undefined };
 
       if (last && !last.tried) {
         // The server has not seen the last change to this item yet, so it simply becomes this one.
@@ -1233,8 +1337,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           };
         }
 
-        last.readyAt = Math.min(now + wait, last.t + maxWait);
-        last.settle.push({ resolve, reject });
+        last.readyAt = relayed ? now : Math.min(now + wait, last.t + maxWait);
+        last.conditional ||= relayed?.conditional;
+        last.settle.push(settle);
         this.persistMutation(last);
         return;
       }
@@ -1245,13 +1350,15 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         t: now,
         type,
         payload,
-        baseVersion: this.base.get(key)?.v ?? null,
+        baseVersion: relayed ? relayed.baseVersion : (this.base.get(key)?.v ?? null),
+        conditional: relayed?.conditional,
         key,
         id,
         sent: false,
         tried: false,
-        readyAt: now + Math.min(wait, maxWait),
-        settle: [{ resolve, reject }],
+        // The other tab has held it back already
+        readyAt: relayed ? now : now + Math.min(wait, maxWait),
+        settle: [settle],
       });
     });
     // Callers are free to ignore the result
@@ -1343,7 +1450,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       mutation.sent = true;
       mutation.tried = true;
       // The age counts from when the change was made, not from an earlier attempt to send it
-      const conditional = now - mutation.t >= conditionalAfter;
+      const conditional = mutation.conditional === true || now - mutation.t >= conditionalAfter;
 
       const message: unknown[] = [
         mutation.type,
@@ -1630,6 +1737,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       return true;
     }
 
+    if (this.tabs && !this.tabs.isLeader) {
+      // The tab in charge has it in memory, which is much faster than reading the storage ourselves
+      return true;
+    }
+
     if (!this.loaded || collQuery.loading) {
       return false;
     }
@@ -1761,6 +1873,12 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
       this.base.set(key, { item, v: stored.v, order: this.nextOrder++, stored: true });
       this.digestRevision++;
+      this.relay?.onItemChange(
+        item[this.options.collection.id],
+        undefined,
+        { item, v: stored.v },
+        stored.v,
+      );
       this.changed(key);
 
       // Queries that are connected to the server don't expect items to appear out of nowhere
