@@ -471,10 +471,11 @@ A custom storage can get the same by offering these optional methods. Without th
 | `listKeys(prefix)`      | the keys that start with the prefix, without reading the values                      |
 | `count(prefix)`         | how many keys start with the prefix                                                  |
 
-| Option       | Default                            | Meaning                                                    |
-| ------------ | ---------------------------------- | ---------------------------------------------------------- |
-| `storageKey` | `cross-state:collection:<domain>:` | prefix of all keys                                         |
-| `retention`  | `{ days: 7 }`                      | how long data of queries that are not used anymore is kept |
+| Option           | Default                            | Meaning                                                                                            |
+| ---------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `storageKey`     | `cross-state:collection:<domain>:` | prefix of all keys                                                                                 |
+| `retention`      | `{ days: 7 }`                      | how long data of queries that are not used anymore is kept                                         |
+| `storageCleanup` | `{ hours: 24 }`                    | how often the storage is searched for items that no query asks for anymore; `false` to turn it off |
 
 `await client.ready` resolves when the sync positions have been loaded, `await client.flushStorage()` when everything has been written.
 
@@ -493,14 +494,11 @@ createClientCollection({
 
 When a query is dropped from memory, nothing is written: its items are in the storage already. When it is used again, the client reads them back in the cheapest way it can:
 
-1. **A query that was dropped in this session** remembers which items it had. Exactly those are read, in one transaction. The list follows what other queries write in the meantime.
-2. **A filter on the id** - `{ id }` or `{ id: { $in: [...] } }` - is a direct lookup.
-3. **If everything that is in the storage is in memory anyway**, nothing is read.
-4. **Otherwise the storage is walked through once**, in chunks: each item is parsed, kept if it matches and discarded if not. That is the case for the first use of a query after a reload. It costs time, but no bandwidth and no server load.
+1. **A filter on the id** - `{ id }` or `{ id: { $in: [...] } }` - is a direct lookup.
+2. **If everything that is in the storage is in memory anyway**, nothing is read.
+3. **Otherwise the storage is walked through once**, in chunks: each item is parsed, kept if it matches and discarded if not. It costs time, but no bandwidth and no server load.
 
 Then the query is revalidated: the server sends what is newer than the newest item the client has, plus a fingerprint of the whole result. Only if the fingerprints differ, the two narrow down what is missing or outdated. A new query that finds some of its items in the storage - left there by other queries - starts the same way instead of downloading everything.
-
-The lists from point 1 are kept in memory, at roughly 50 to 80 bytes per item. They are only kept by the tab that is in charge of the storage; other tabs walk through the storage instead.
 
 ### Several tabs
 
@@ -745,10 +743,10 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 
 - **No sorting or limits in queries.** Sort and slice on the client.
 - **No partial updates.** `put` replaces the whole item.
-- **The first use of a query after a reload walks through the whole storage**, unless it filters by id. Items of other queries are parsed and discarded on the way. There are no indexes for other fields.
-- **A reload is followed by a fingerprint comparison per query.** That costs the server one pass over the ids and versions of the query's items, where a short reconnect would be answered from the changelog.
+- **A query whose items are not in memory walks through the whole storage when it is used**, unless it filters by id. Items of other queries are parsed and discarded on the way. There are no indexes for other fields.
+- **A reload is followed by a fingerprint comparison per query**, where a short reconnect would be answered from the changelog. Servers keep the fingerprints of queries that somebody is subscribed to, so this is cheap unless the query is new to the server.
 - **Starting or revalidating a query looks at all items in memory once.** Changes afterwards are cheap, but a client with hundreds of thousands of items in memory and many short-lived queries will notice.
-- **Items in the storage that no query asks for anymore are only removed when the storage is walked through.**
+- **Items in the storage that no query asks for anymore are removed with a delay**: a minute after the start and then once a day (`storageCleanup`), or when `client.cleanStorage()` is called.
 - **The server checks every distinct query for every change.** Equal queries of many connections are evaluated once, but different queries are not indexed against each other yet.
 - **A change that is sent again can be reported as a conflict.** Servers recognize a resend if it reaches the same server, or if the item still is what the change made it. If the confirmation got lost, the client reconnects to another server _and_ somebody else has changed the item in between, the resend is rejected with `'conflict'` under `rejectStale` - although it had been applied. The client still ends up with the right state.
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.

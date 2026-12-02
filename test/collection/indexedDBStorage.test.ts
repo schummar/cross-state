@@ -437,17 +437,14 @@ describe('client collection with IndexedDB storage', () => {
     expect(itemScans()).toBe(1);
     expect(peer.client.items.length).toBeLessThanOrEqual(31);
 
-    // When the query comes back after it was dropped from memory, exactly its items are read
+    // When the query comes back after it was dropped from memory, the database is walked through again
     cancel();
     await vi.waitFor(() => expect(some.members).toBeUndefined());
     await vi.waitFor(() => expect(peer.client.items).toEqual([]));
-    getItems.mockClear();
 
     using _ = some.subscribe(() => undefined);
     await vi.waitFor(() => expect(some.get().items).toHaveLength(30));
-    expect(itemReads()).toHaveLength(30);
-    expect(getItems).toHaveBeenCalledTimes(1);
-    expect(itemScans()).toBe(1);
+    expect(itemScans()).toBe(2);
     expect(listItems).not.toHaveBeenCalled();
   });
 

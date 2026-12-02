@@ -93,6 +93,11 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    * @default { days: 7 }
    */
   retention?: Duration;
+  /** How often the storage is searched for items that no query asks for anymore. The first search happens a minute after the start.
+   * Set to false to turn it off; `client.cleanStorage()` does it on demand.
+   * @default { hours: 24 }
+   */
+  storageCleanup?: Duration | false;
   /** How long the items of queries that are not used anymore are kept in memory.
    * When such a query is used again, its items are read from the storage and revalidated with the server - or fetched again, if there is no storage.
    * Set to `Infinity` to keep everything for the lifetime of the client.
@@ -180,11 +185,6 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   verified = false;
   /** The items came from the storage: The next sync has to compare them with the server. */
   needsVerify = false;
-  /**
-   * Keys of the items of the query that are in the storage, while they are not in memory.
-   * Lets the query come back by reading just those. Only kept by the client that writes to the storage.
-   */
-  idList?: Set<string>;
   /** Items were added from the storage while the query was being synced: The result of that sync does not cover them. */
   verifyAgain = false;
   /**
@@ -279,6 +279,19 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         }
       }),
     );
+
+    if (options.storage && options.storageCleanup !== false) {
+      const interval = calcDuration(options.storageCleanup ?? { hours: 24 });
+      let timer = setTimeout(function run(this: void) {
+        void cleanup();
+        timer = setTimeout(run, interval);
+        unrefTimer(timer);
+      }, 60_000);
+      const cleanup = () => this.cleanStorage();
+
+      unrefTimer(timer);
+      this.cancels.push(() => clearTimeout(timer));
+    }
 
     if (options.verifyInterval !== undefined) {
       const timer = setInterval(() => this.resync(), calcDuration(options.verifyInterval));
@@ -911,7 +924,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       collQuery.cursor = null;
       collQuery.verified = false;
       collQuery.needsVerify = false;
-      collQuery.idList = undefined;
     }
 
     if (this.storage?.writable) {
@@ -941,7 +953,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.updateDigests(key, current, { item, v });
     this.tombstones.delete(key);
     this.storage?.setItem(key, { item, v });
-    this.noteStored(key, item);
     this.changed(key);
   }
 
@@ -960,11 +971,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       this.tombstones.set(key, Math.max(tombstone, this.tombstones.get(key) ?? 0));
     }
 
-    if (current || this.isListed(key)) {
-      // Also if we don't have it in memory: It might be in the storage
-      this.storage?.setItem(key, undefined);
-      this.noteStored(key, undefined);
-    }
+    // Also if we don't have it in memory: It might be in the storage, for a query whose items have been dropped from memory
+    this.storage?.setItem(key, undefined);
 
     if (!current) {
       return;
@@ -1306,17 +1314,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       if (this.storage) {
-        if (this.storage.writable && collQuery.loaded) {
-          // Remember which items to read when the query comes back. Kept up to date by `noteStored`.
-          collQuery.idList = new Set();
-
-          for (const key of this.track(collQuery)) {
-            if (this.base.get(key)?.stored) {
-              collQuery.idList.add(key);
-            }
-          }
-        }
-
         collQuery.loaded = false;
       } else {
         collQuery.cursor = null;
@@ -1380,7 +1377,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       collQuery.loaded = true;
-      collQuery.idList = undefined;
       collQuery.idleSince = Date.now();
 
       if (collQuery.cursor !== null) {
@@ -1492,7 +1488,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         ) {
           // A query that is up to date would have the item, if it still existed in that version
           storage.setItem(key, undefined);
-          this.noteStored(key, undefined);
           return;
         }
       }
@@ -1526,7 +1521,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const byScan: CollQuery<TCollection>[] = [];
 
     for (const collQuery of queries) {
-      const known = collQuery.idList ?? this.idKeys(collQuery);
+      const known = this.idKeys(collQuery);
 
       if (known) {
         byKey.push(collQuery);
@@ -1599,34 +1594,36 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     );
   }
 
-  /** Whether the item is known to be in the storage for a query whose items are not in memory. */
-  protected isListed(key: string): boolean {
-    for (const collQuery of this.queries.values()) {
-      if (collQuery.idList?.has(key)) {
-        return true;
-      }
+  /**
+   * Remove items from the storage that no query asks for anymore - e.g. because the queries they belonged to have not been used for longer than `retention`.
+   * Runs by itself from time to time (`storageCleanup`). Only the client that writes to the storage does anything.
+   */
+  cleanStorage(): Promise<void> {
+    const { storage } = this;
+
+    if (!storage?.writable || !this.loaded || this.disposed) {
+      return Promise.resolve();
     }
 
-    return false;
-  }
+    const known = Array.from(this.queries.values()).filter(
+      (collQuery) => collQuery.cursor !== null || collQuery.isActive() || collQuery.members,
+    );
 
-  /** An item was written to or removed from the storage: Keep the lists of queries up to date, whose items are only there. */
-  protected noteStored(key: string, item: GetParam<TCollection, 'item'> | undefined): void {
-    if (!this.storage?.writable) {
-      return;
-    }
+    return Promise.resolve(
+      storage.scanItems((key, parse) => {
+        if (this.base.has(key)) {
+          return;
+        }
 
-    for (const collQuery of this.queries.values()) {
-      if (!collQuery.idList) {
-        continue;
-      }
+        const stored = parse();
 
-      if (item !== undefined && matchesUntyped(item, collQuery.query)) {
-        collQuery.idList.add(key);
-      } else {
-        collQuery.idList.delete(key);
-      }
-    }
+        if (stored && !known.some((collQuery) => matchesUntyped(stored.item, collQuery.query))) {
+          storage.setItem(key, undefined);
+        }
+      }),
+    ).catch((error) => {
+      console.error(`[${this.options.collection.domain}] Failed to clean up the storage:`, error);
+    });
   }
 
   protected persistMutation(mutation: PendingMutation<TCollection>): void {
@@ -1958,6 +1955,13 @@ export function guardPendingChanges(
       target.removeEventListener?.('beforeunload', onBeforeUnload);
     }
   };
+}
+
+/** Don't keep a process alive just for a timer */
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+    (timer as { unref: () => void }).unref();
+  }
 }
 
 export function createClientCollection<TCollection extends Collection>(

@@ -291,54 +291,6 @@ describe.each([
     expect(query.get().items[0]?.subject).toBe('Updated later');
   });
 
-  test('only the client in charge keeps lists of what dropped queries have in the storage', async () => {
-    const context = setup();
-    const storage = new TestStorage(delay);
-    const locks = new FakeLocks();
-    const open = () => {
-      const peer = context.createPeer(undefined, { storage, locks, memoryRetention: 30 });
-      const all = peer.client.getQuery({});
-      const mine = peer.client.getQuery({ userId: '1' });
-      return { ...peer, all, mine };
-    };
-    const dropped = async (tab: ReturnType<typeof open>) => {
-      const cancel = tab.mine.subscribe(() => undefined);
-      await vi.waitFor(() => expect(tab.mine.get().status).toBe('synced'));
-      cancel();
-      await vi.waitFor(() => expect(tab.mine.members).toBeUndefined());
-      await vi.waitFor(() => expect(tab.mine.loaded).toBe(false));
-    };
-
-    const first = open();
-    const second = open();
-    const keepFirst = first.all.subscribe(() => undefined);
-    using _keepSecond = second.all.subscribe(() => undefined);
-    await vi.waitFor(() => expect(second.all.get().status).toBe('synced'));
-    expect(second.client.isPersisting.get()).toBe(false);
-
-    await dropped(first);
-    await dropped(second);
-    expect(first.mine.idList).toEqual(new Set(['"1"', '"3"']));
-    expect(second.mine.idList).toBeUndefined();
-
-    // The list of the client in charge follows what it writes
-    await context.server.put(createEmail(4, { userId: '1' }));
-    await context.server.delete('3');
-    await vi.waitFor(() => expect(first.mine.idList).toEqual(new Set(['"1"', '"4"'])));
-
-    // After taking over, the second client builds its own lists
-    keepFirst();
-    first.client.dispose();
-    await vi.waitFor(() => expect(second.client.isPersisting.get()).toBe(true));
-    await dropped(second);
-    expect(second.mine.idList).toEqual(new Set(['"1"', '"4"']));
-
-    // And they lead to the right items
-    using _mine = second.mine.subscribe(() => undefined);
-    await vi.waitFor(() => expect(second.mine.get().status).toBe('synced'));
-    expect(ids(second.mine.get().items)).toEqual(['1', '4']);
-  });
-
   test('locks: false turns the coordination off', async () => {
     const context = setup();
     const storage = new TestStorage(delay);

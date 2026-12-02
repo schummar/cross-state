@@ -1,6 +1,6 @@
 import { createEmail, exampleEmails, settle, setup, sortById, TestStorage } from './fixtures';
 import { guardPendingChanges } from '@collection/client';
-import { describe, expect, test, vi } from 'vite-plus/test';
+import { afterEach, describe, expect, test, vi } from 'vite-plus/test';
 
 const ids = (items: Iterable<{ id: string }>) => sortById(items).map((x) => x.id);
 
@@ -374,6 +374,84 @@ describe('pending changes', () => {
 
     add.mockRestore();
     remove.mockRestore();
+  });
+});
+
+describe('storage cleanup', () => {
+  const storedIds = (storage: TestStorage) =>
+    Array.from(storage.items.keys())
+      .filter((key) => key.includes(':item:'))
+      .map((key) => JSON.parse(key.split(':item:')[1]!) as string)
+      .sort();
+
+  /** A storage that holds the items of two queries, one of which has not been used for too long. */
+  async function setupStale() {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(new Date('2026-01-01'));
+
+    const storage = new TestStorage();
+    const context = setup();
+    const first = context.createPeer(undefined, { storage });
+    first.client.getQuery({ userId: '2' }).subscribe(() => undefined)();
+    const promise = first.client.get({ userId: '2' });
+    await vi.advanceTimersByTimeAsync(50);
+    await promise;
+    await first.client.flushStorage();
+    first.link.disconnect();
+    first.client.dispose();
+
+    vi.setSystemTime(new Date('2026-01-10'));
+    return { storage, context };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test('items that no query asks for anymore are removed a minute after the start', async () => {
+    const { storage, context } = await setupStale();
+    const peer = context.createPeer(undefined, { storage, retention: { days: 7 } });
+    using _ = peer.client.getQuery({ id: '1' }).subscribe(() => undefined);
+    await vi.advanceTimersByTimeAsync(1000);
+    await peer.client.flushStorage();
+    expect(storedIds(storage)).toEqual(['1', '2']);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await peer.client.flushStorage();
+    expect(storedIds(storage)).toEqual(['1']);
+
+    peer.client.dispose();
+  });
+
+  test('it can be run on demand and turned off', async () => {
+    const { storage, context } = await setupStale();
+    const peer = context.createPeer(undefined, {
+      storage,
+      retention: { days: 7 },
+      storageCleanup: false,
+    });
+    await peer.client.ready;
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(storedIds(storage)).toEqual(['2']);
+
+    await peer.client.cleanStorage();
+    await peer.client.flushStorage();
+    expect(storedIds(storage)).toEqual([]);
+
+    peer.client.dispose();
+  });
+
+  test('items of queries that are still remembered stay', async () => {
+    const { storage, context } = await setupStale();
+    const peer = context.createPeer(undefined, { storage, retention: { days: 30 } });
+    await peer.client.ready;
+
+    await peer.client.cleanStorage();
+    await peer.client.flushStorage();
+    expect(storedIds(storage)).toEqual(['2']);
+
+    peer.client.dispose();
   });
 });
 
