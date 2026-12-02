@@ -276,7 +276,7 @@ describe('limits', () => {
   });
 
   test('a connection is closed when a message contains an invalid encoding', async () => {
-    const { createPeer, store } = setup({ server: { authorizeWrite: 'allow-all' } });
+    const { createPeer, store } = setup();
     const peer = createPeer();
     using _ = peer.client.getQuery({}).subscribe(() => undefined);
     await settle();
@@ -291,7 +291,7 @@ describe('limits', () => {
   });
 
   test('values keep their types although the transport only knows JSON', async () => {
-    const { createPeer, store } = setup({ server: { authorizeWrite: 'allow-all' } });
+    const { createPeer, store } = setup();
     const peer = createPeer();
     const query = peer.client.getQuery({ modifiedOn: { $gte: new Date('2026-01-01') } });
     using _ = query.subscribe(() => undefined);
