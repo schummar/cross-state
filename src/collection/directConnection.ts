@@ -61,7 +61,7 @@ class DirectServer<TUser> extends ServerConnection<TUser> {
     });
   }
 
-  close(): void {
+  close(_code?: number, _reason?: string): void {
     this.notifyClose();
   }
 }

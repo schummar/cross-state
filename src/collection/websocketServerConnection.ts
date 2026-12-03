@@ -20,13 +20,6 @@ export interface WebSocketServerConnectionOptions {
 }
 
 /**
- * Close codes that tell the client not to reconnect on its own: The user is not signed in (anymore) or not allowed to connect.
- * Browsers don't reveal the HTTP status of a refused upgrade, so refuse a connection by accepting it and closing it with one of these.
- */
-export const CLOSE_UNAUTHORIZED = 4401;
-export const CLOSE_FORBIDDEN = 4403;
-
-/**
  * Settings for the `perMessageDeflate` option of `ws`' WebSocketServer that suit collections: Messages are JSON with a lot of repetition,
  * so they shrink to a fraction. Small messages are sent as they are. Browsers support it out of the box.
  *

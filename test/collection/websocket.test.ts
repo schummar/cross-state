@@ -1,11 +1,11 @@
 // @vitest-environment node
 import { createClientCollection } from '@collection/client';
 import { createCollection } from '@collection/collection';
+import { CLOSE_UNAUTHORIZED } from '@collection/connection';
 import { InMemoryStore } from '@collection/inMemoryStore';
 import { ServerCollection } from '@collection/server';
 import { WebSocketClientConnection } from '@collection/websocketClientConnection';
 import {
-  CLOSE_UNAUTHORIZED,
   COLLECTION_DEFLATE,
   WebSocketServerConnection,
 } from '@collection/websocketServerConnection';

@@ -18,7 +18,7 @@ import {
   MAX_BUCKETS,
   type DigestEntry,
 } from '@collection/digest';
-import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
+import { andFilters, matchesUntyped, validateFilter, type FilterInput } from '@collection/filter';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -91,6 +91,10 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
    * @default 5000
    */
   gapTimeout?: number;
+  /** Called for errors that are not passed on to a caller: the start failed, a message or query could not be processed, ...
+   * @default logs to console.error
+   */
+  onError?: (error: unknown, context: string) => void;
 }
 
 export interface ServerLimits {
@@ -294,6 +298,12 @@ export class ServerCollection<TCollection extends Collection> {
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
   protected flushScheduled = false;
+  protected loadedState: { isLoaded: boolean; promise: Promise<void>; resolve: () => void } =
+    (() => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      return { isLoaded: false, promise, resolve };
+    })();
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -307,6 +317,10 @@ export class ServerCollection<TCollection extends Collection> {
       this.epoch = state.epoch;
       this.log = createLog(state.seq);
       this.isReady = true;
+
+      if (state.seq > 0) {
+        this.markLoaded();
+      }
 
       this.cancelWatch = options.store.watch?.((event) => {
         if (event === 'reset') {
@@ -330,7 +344,7 @@ export class ServerCollection<TCollection extends Collection> {
     if (isPromise(state)) {
       this.ready = state.then(init);
       this.ready.catch((error) => {
-        console.error(`[${options.collection.domain}] Failed to start:`, error);
+        this.reportError(error, 'Failed to start');
       });
     } else {
       init(state);
@@ -340,6 +354,57 @@ export class ServerCollection<TCollection extends Collection> {
 
   get store(): CollectionStore<TCollection> {
     return this.options.store;
+  }
+
+  /** Whether the collection has ever had an item written to it - in this or an earlier run. False for a fresh, empty store. */
+  get isLoaded(): boolean {
+    return this.loadedState.isLoaded;
+  }
+
+  /** Resolves as soon as the collection has had an item written to it - right away for a store that has been filled before. */
+  get loaded(): Promise<void> {
+    return this.loadedState.promise;
+  }
+
+  /** Read an item - for code on the server. Not subject to `authorizeRead`. */
+  async get(id: GetIdType<TCollection>): Promise<GetParam<TCollection, 'item'> | null> {
+    if (!this.isReady) {
+      await this.ready;
+    }
+
+    return (await this.options.store.get(id))?.item ?? null;
+  }
+
+  /** Read all items that match the filter - for code on the server. Not subject to `authorizeRead`. */
+  async list<const F>(
+    filter: FilterInput<GetParam<TCollection, 'item'>, F> = {} as FilterInput<
+      GetParam<TCollection, 'item'>,
+      F
+    >,
+  ): Promise<GetParam<TCollection, 'item'>[]> {
+    if (!this.isReady) {
+      await this.ready;
+    }
+
+    const items: GetParam<TCollection, 'item'>[] = [];
+    let records = this.options.store.list(filter as GetParam<TCollection, 'query'>, null);
+    if (isPromise(records)) {
+      records = await records;
+    }
+
+    for await (const record of records) {
+      items.push(record.item);
+    }
+
+    return items;
+  }
+
+  protected reportError(error: unknown, context: string): void {
+    if (this.options.onError) {
+      this.options.onError(error, context);
+    } else {
+      console.error(`[${this.options.collection.domain}] ${context}:`, error);
+    }
   }
 
   /** The position of the latest change this node knows about */
@@ -376,7 +441,7 @@ export class ServerCollection<TCollection extends Collection> {
       state
         .q(() => this.receive(connection, state, message))
         .catch((error) => {
-          console.error(`[${this.options.collection.domain}] Failed to process message:`, error);
+          this.reportError(error, 'Failed to process message');
         });
     });
 
@@ -779,7 +844,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     void this.syncQuery(connection, state, queryState, cursor, verify).catch((error) => {
       if (!queryState.ac.signal.aborted) {
-        console.error(`[${collection.domain}] Failed to sync query:`, error);
+        this.reportError(error, 'Failed to sync query');
         this.send(connection, [['error', key, 'Failed to sync query']]);
       }
     });
@@ -1427,7 +1492,7 @@ export class ServerCollection<TCollection extends Collection> {
         });
       }
     } catch (error) {
-      console.error(`[${collection.domain}] Failed to process mutation:`, error);
+      this.reportError(error, 'Failed to process mutation');
       reject('error');
     } finally {
       this.trackMutation(mutationId);
@@ -1483,7 +1548,14 @@ export class ServerCollection<TCollection extends Collection> {
       this.resync();
       this.runWaiting();
     } catch (error) {
-      console.error(`[${this.options.collection.domain}] Failed to reset:`, error);
+      this.reportError(error, 'Failed to reset');
+    }
+  }
+
+  protected markLoaded(): void {
+    if (!this.loadedState.isLoaded) {
+      this.loadedState.isLoaded = true;
+      this.loadedState.resolve();
     }
   }
 
@@ -1527,6 +1599,8 @@ export class ServerCollection<TCollection extends Collection> {
     if (this.isDisposed) {
       return;
     }
+
+    this.markLoaded();
 
     for (const next of this.log.add(change)) {
       this.fanOut(next);

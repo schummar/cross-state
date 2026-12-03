@@ -83,6 +83,16 @@ export abstract class ClientConnection extends Connection<
   }
 }
 
+/**
+ * Close codes that tell the client not to reconnect on its own: The user is not signed in (anymore) or not allowed to connect.
+ * Browsers don't reveal the HTTP status of a refused WebSocket upgrade, so refuse a connection by accepting it and closing it with one of these.
+ */
+export const CLOSE_UNAUTHORIZED = 4401;
+export const CLOSE_FORBIDDEN = 4403;
+
+/** Longest delay setTimeout supports */
+const MAX_TIMEOUT = 2 ** 31 - 1;
+
 /** Server side of a connection. Represents exactly one session: After it is closed, a new connection has to be created. */
 export abstract class ServerConnection<TUser = unknown> extends Connection<
   CollectionUpMessage,
@@ -93,8 +103,43 @@ export abstract class ServerConnection<TUser = unknown> extends Connection<
   protected closeListeners: Set<() => void> = new Set();
   protected userListeners: Set<() => void> = new Set();
 
-  /** End the session. The client may connect again - as a new connection. */
-  abstract close(): void;
+  /**
+   * End the session. The client may connect again - as a new connection.
+   * Transports that support it pass `code` and `reason` on: `CLOSE_UNAUTHORIZED` and `CLOSE_FORBIDDEN` stop the client from reconnecting on its own.
+   */
+  abstract close(code?: number, reason?: string): void;
+
+  protected expiryTimer?: ReturnType<typeof setTimeout>;
+
+  /**
+   * Close the connection with `CLOSE_UNAUTHORIZED` at the given time - e.g. when the session it was authenticated with expires.
+   * Calling it again moves the time; `null` cancels it.
+   */
+  expireAt(time: Date | number | null): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+
+    if (time === null || this.closed) {
+      return;
+    }
+
+    const at = typeof time === 'number' ? time : time.getTime();
+
+    const schedule = () => {
+      const delay = at - Date.now();
+
+      if (delay <= 0) {
+        this.close(CLOSE_UNAUTHORIZED, 'Session expired');
+        return;
+      }
+
+      this.expiryTimer = setTimeout(schedule, Math.min(delay, MAX_TIMEOUT));
+      const timer = this.expiryTimer as { unref?: () => void };
+      timer.unref?.();
+    };
+
+    schedule();
+  }
 
   /**
    * Call this when the user or their rights have changed - e.g. after a role was granted or revoked.
@@ -134,6 +179,7 @@ export abstract class ServerConnection<TUser = unknown> extends Connection<
     }
 
     this.closed = true;
+    clearTimeout(this.expiryTimer);
 
     for (const listener of Array.from(this.closeListeners)) {
       listener();
