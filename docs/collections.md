@@ -457,7 +457,7 @@ const open = await todoServer.list({ done: false }); // all matching items
 
 **Has the collection ever been filled?** A fresh, empty store and a store whose items have all been deleted look alike to clients: both give an empty, synced query. `server.isLoaded` tells whether anything has ever been written to the collection - in this run or an earlier one, since the store's sequence is persistent - and `await server.loaded` waits for it. Useful for health checks, or to hold back connections until a first import has run.
 
-As a rough guide, measured against a local MongoDB with items of about 1.7 kB: 500 single `put`s take about 2 s, 500 unchanged single `put`s about 0.25 s, and a `putMany` of 500 items about 50 ms, changed or not.
+As a rough guide, measured against a local MongoDB with items of about 1.7 kB: 500 single `put`s take about 2 s, 500 unchanged single `put`s about 1 s, and a `putMany` of 500 items about 50 ms, changed or not.
 
 ## Authorization
 
@@ -808,7 +808,7 @@ Documents are your items, unchanged, plus a version field (`_v`). The id of an i
 Things to know:
 
 - **Set a `filter` schema.** Without it, clients can filter on every field that is stored in a document - also on fields that your item schema would never send to them. See [Filter validation](#filter-validation).
-- **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers - use `putMany` for bulk writes. Writes that change nothing don't take a sequence number and are answered without a transaction.
+- **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers - use `putMany` for bulk writes. Writes that change nothing don't take a sequence number and write nothing.
 - **Pre- and post-images are required** (`changeStreamPreAndPostImages`). They are how a server learns what a document looked like before somebody else changed it - which tells whose queries it has left. The store enables them itself if the database user is allowed to (`collMod`, e.g. the `dbAdmin` role). Otherwise prepare the collection once, or the store refuses to start:
 
   ```js
@@ -971,7 +971,7 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.
 - **No consistency across collections.** Each collection is synchronized on its own.
 - **The changelog holds each change twice**, the item before and after it. Memory per collection and node is bounded by `changelogSize` and `changelogMaxBytes` (10 MB by default) - lower them for collections with large items.
-- **Single server writes read the item first**, to skip writes that change nothing without a transaction. For new or changed items that makes a single `put` on MongoDB about 15% slower than before. Use `putMany` for bulk writes.
+- **Single server writes are transactions.** Each `put` - also one that changes nothing - is one transaction of its own. Use `putMany` for bulk writes: one transaction per 1000 items.
 - **Patches only reach clients that are known to have the previous version.** Items that enter a query, and clients whose query is still syncing, get the whole item. Arrays are patched only when entries are appended; any other change to an array sends the whole array.
 - **Compression is up to the transport.** `COLLECTION_DEFLATE` is a recommendation for `ws`; other servers (e.g. behind a proxy that terminates WebSockets) have to enable permessage-deflate themselves.
 - **A refused WebSocket upgrade (HTTP 401/403) still looks like being offline** to browsers. Accept the socket and close it with `CLOSE_UNAUTHORIZED` / `CLOSE_FORBIDDEN` instead.

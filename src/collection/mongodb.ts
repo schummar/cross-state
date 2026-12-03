@@ -348,17 +348,6 @@ export class MongoStore<
   ): Promise<
     StoreChange<TCollection> | StoreConflict | StoreUnchanged<GetParam<TCollection, 'item'>>
   > {
-    if (options?.skipUnchanged && options.ifVersion === undefined) {
-      // Most writes of periodic producers change nothing. Those are answered without a transaction.
-      await this.init();
-      const document = await this.coll.findOne({ _id: item[this.options.collection.id] });
-      const old = document ? this.toRecord(document) : null;
-
-      if (old && deepEqual(old.item, stripUndefined(item))) {
-        return { unchanged: true, record: old };
-      }
-    }
-
     const [result] = await this.writeMany([{ type: 'put', item, options }]);
     return result as Exclude<StoreWriteResult<TCollection>, null>;
   }
