@@ -127,6 +127,12 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
   memoryRetention?: Duration;
   /** If set, all active queries are revalidated periodically. Detects changes that the server did not notice. */
   verifyInterval?: Duration;
+  /**
+   * How long a query stays subscribed on the server after its last subscriber is gone. Bridges short gaps - like a calculated store
+   * that drops and renews its subscriptions while it recalculates, or a page that is replaced by another one using the same query.
+   * @default 0
+   */
+  queryRetain?: Duration;
   /** Called when the server refuses a mutation. The optimistic change has been rolled back at that point. */
   onReject?: (rejection: CollectionRejection<TCollection>) => void;
 }
@@ -668,20 +674,23 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const collQuery = new CollQuery(this, key, query);
     collQuery.loaded = !this.storage;
 
-    collQuery.addEffect(() => {
-      collQuery.lastActive = Date.now();
-      // Subscribers are about to read the state anyway. Notifying them while they are still subscribing would be too early.
-      this.enable(collQuery, false, true);
+    collQuery.addEffect(
+      () => {
+        collQuery.lastActive = Date.now();
+        // Subscribers are about to read the state anyway. Notifying them while they are still subscribing would be too early.
+        this.enable(collQuery, false, true);
 
-      if (!collQuery.loaded && !collQuery.loading) {
-        // Not connected: Still show what the storage has
-        this.ensureLoaded(collQuery);
-      }
+        if (!collQuery.loaded && !collQuery.loading) {
+          // Not connected: Still show what the storage has
+          this.ensureLoaded(collQuery);
+        }
 
-      return () => {
-        this.disable(collQuery);
-      };
-    });
+        return () => {
+          this.disable(collQuery);
+        };
+      },
+      { retain: this.options.queryRetain },
+    );
 
     this.queries.set(key, collQuery);
     return collQuery;
