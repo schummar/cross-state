@@ -117,6 +117,7 @@ async function subscribed(store: CollectionStore<typeof jobCollection>, changelo
 const results: Record<string, string | number> = {};
 
 afterAll(() => {
+  // oxlint-disable-next-line no-console
   console.log('\nCollection cost\n' + JSON.stringify(results, null, 2));
 });
 

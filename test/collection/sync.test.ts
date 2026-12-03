@@ -658,8 +658,8 @@ describe('many connections', () => {
     (server as any).publish(store.put(item));
 
     // 2 distinct queries - not 50 subscriptions. And the item is encoded once for all of them, which reads the field twice.
-    // (Checked before the clients receive the item and look at it themselves.)
-    expect(evaluations).toBe(4);
+    // The changelog estimates its size once. (Checked before the clients receive the item and look at it themselves.)
+    expect(evaluations).toBe(5);
     await settle();
     expect(peers.filter((peer) => peer.receivedOps('update').length === 1)).toHaveLength(25);
     expect(peers.filter((peer) => peer.receivedOps().length === 0)).toHaveLength(25);

@@ -1,5 +1,5 @@
 import type { Backplane } from '@collection/backplane';
-import { Changelog, type Change } from '@collection/changelog';
+import { Changelog, type Change, type LogEntry } from '@collection/changelog';
 import { applyChangeOps, isChangeOps, toChangeOps, type ChangesInput } from '@collection/changes';
 import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
@@ -12,7 +12,7 @@ import {
   MAX_BUCKETS,
   type DigestEntry,
 } from '@collection/digest';
-import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
+import { andFilters, filterFields, matchesUntyped, validateFilter } from '@collection/filter';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -59,6 +59,10 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
    * @default 1000
    */
   changelogSize?: number;
+  /** How much memory the changelog may take at most - estimated from the size of the items. Older changes are dropped first.
+   * @default 10_000_000 (10 MB)
+   */
+  changelogMaxBytes?: number;
   /** What the revalidation covers: Only ids and versions - or also the content, which detects changes that bypassed the store's versioning.
    * @default 'version'
    */
@@ -238,6 +242,13 @@ interface BackplaneMessage<TCollection extends Collection> {
   change: StoreChange<TCollection>;
 }
 
+/** What the changelog keeps of the state before a change */
+interface OldProjection {
+  fields: Record<string, unknown>;
+  /** How many of the known fields were known at the time */
+  known: number;
+}
+
 type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<TCollection> };
 
 const MAX_TRACKED_CLIENTS = 10_000;
@@ -277,14 +288,20 @@ export class ServerCollection<TCollection extends Collection> {
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
   protected flushScheduled = false;
+  protected knownFields: Map<string, number> = new Map();
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
-    this.log = new Changelog(options.changelogSize ?? 1000);
+    const createLog = (seq?: number) =>
+      new Changelog<GetParam<TCollection, 'item'>>(options.changelogSize ?? 1000, seq, {
+        maxBytes: options.changelogMaxBytes ?? 10_000_000,
+        keepOld: (old) => this.projectOld(old.item),
+      });
+    this.log = createLog();
 
     const init = (state: { epoch: string; seq: number }) => {
       this.epoch = state.epoch;
-      this.log = new Changelog(options.changelogSize ?? 1000, state.seq);
+      this.log = createLog(state.seq);
       this.isReady = true;
 
       this.cancelWatch = options.store.watch?.((event) => {
@@ -778,14 +795,18 @@ export class ServerCollection<TCollection extends Collection> {
     const changes = since !== null && !verify ? this.log.since(since) : null;
 
     if (changes) {
-      const net = new Map<string, { matched: boolean; last: StoreChange<TCollection> }>();
+      const net = new Map<
+        string,
+        { matched: boolean; last: LogEntry<GetParam<TCollection, 'item'>> }
+      >();
+      const needs = this.fieldsNeeded(query);
 
       for (const change of changes) {
         const id = simpleHash(change.id);
         const entry = net.get(id) ?? { matched: false, last: change };
         entry.last = change;
         entry.matched ||=
-          (!!change.old && matchesUntyped(change.old.item, query)) ||
+          this.oldMatches(change.old as OldProjection | null, query, needs) ||
           (!!change.new && matchesUntyped(change.new.item, query));
         net.set(id, entry);
       }
@@ -1098,6 +1119,7 @@ export class ServerCollection<TCollection extends Collection> {
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     queryState: QueryState<TCollection>,
   ): void {
+    this.registerFields(queryState.query);
     const subscription = this.subscriptions.get(queryState.hash) ?? {
       query: queryState.query,
       connections: new Map(),
@@ -1160,6 +1182,61 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     return false;
+  }
+
+  /**
+   * The changelog does not keep the whole state before a change - that would double its memory. It keeps the fields that filters
+   * have looked at so far: enough to tell for those filters whether the item matched before.
+   */
+  protected projectOld(item: GetParam<TCollection, 'item'>): OldProjection {
+    const fields: Record<string, unknown> = {};
+
+    for (const field of this.knownFields.keys()) {
+      if (field in item) {
+        fields[field] = item[field];
+      }
+    }
+
+    return { fields, known: this.knownFields.size };
+  }
+
+  /** Whether the item matched the query before the change - true if that can't be told, since the query looks at fields that were not kept. */
+  protected oldMatches(
+    old: OldProjection | null,
+    query: GetParam<TCollection, 'query'>,
+    needs: number,
+  ): boolean {
+    if (!old) {
+      return false;
+    }
+
+    return needs <= old.known ? matchesUntyped(old.fields, query) : true;
+  }
+
+  /** How many of the known fields a projection must cover for the query */
+  protected fieldsNeeded(query: GetParam<TCollection, 'query'>): number {
+    let needs = 0;
+
+    for (const field of filterFields(query)) {
+      const index = this.knownFields.get(field);
+
+      if (index === undefined) {
+        return Infinity;
+      }
+
+      needs = Math.max(needs, index + 1);
+    }
+
+    return needs;
+  }
+
+  /** Fields that filters of this server have looked at. Only grows, so a projection covers the first `known` of them. */
+  protected registerFields(query: GetParam<TCollection, 'query'>): void {
+    for (const field of filterFields(query)) {
+      if (!this.knownFields.has(field)) {
+        this.knownFields.set(field, this.knownFields.size);
+      }
+    }
   }
 
   ///////////////////////////////////////////////////////////////////////////////

@@ -124,6 +124,28 @@ describe('short gaps are caught up from the changelog', () => {
     expect(peer.receivedOps('update', 'remove')).toEqual([]);
   });
 
+  test('an item that left the query while the client was away is removed, although the server has forgotten the query', async () => {
+    const { createPeer, server } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({ subject: 'Hello 1' }).subscribe(() => undefined);
+    await settle();
+    expect(ids(peer.client.items)).toEqual(['1']);
+    peer.link.disconnect();
+
+    // The server forgets the query while the client is away. The change happens without anybody looking at the subject.
+    await settle();
+    await server.put(createEmail(1, { subject: 'Changed' }));
+    await server.put(createEmail(2, { subject: 'Changed' }));
+    peer.clear();
+    peer.link.connect();
+    await settle();
+
+    expect(peer.receivedOps('update', 'remove').map((message) => message.slice(0, 2))).toEqual(
+      expect.arrayContaining([['remove', '1']]),
+    );
+    expect(peer.client.items).toEqual([]);
+  });
+
   test('an item that moved from one query to another is not lost', async () => {
     const { createPeer, server } = setup();
     const peer = createPeer();
