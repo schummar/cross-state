@@ -970,3 +970,9 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **Dot notation does not lead through arrays.** Use `$elemMatch`.
 - **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.
 - **No consistency across collections.** Each collection is synchronized on its own.
+- **The changelog holds each change twice**, the item before and after it. Memory per collection and node is bounded by `changelogSize` and `changelogMaxBytes` (10 MB by default) - lower them for collections with large items.
+- **Single server writes read the item first**, to skip writes that change nothing without a transaction. For new or changed items that makes a single `put` on MongoDB about 15% slower than before. Use `putMany` for bulk writes.
+- **Patches only reach clients that are known to have the previous version.** Items that enter a query, and clients whose query is still syncing, get the whole item. Arrays are patched only when entries are appended; any other change to an array sends the whole array.
+- **Compression is up to the transport.** `COLLECTION_DEFLATE` is a recommendation for `ws`; other servers (e.g. behind a proxy that terminates WebSockets) have to enable permessage-deflate themselves.
+- **A refused WebSocket upgrade (HTTP 401/403) still looks like being offline** to browsers. Accept the socket and close it with `CLOSE_UNAUTHORIZED` / `CLOSE_FORBIDDEN` instead.
+- **Clearing the storage reaches other tabs through `BroadcastChannel`.** Where it is not available, other tabs only notice on their next start.
