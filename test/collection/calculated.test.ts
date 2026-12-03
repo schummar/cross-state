@@ -32,3 +32,26 @@ describe('queries in calculated stores', () => {
     expect(peer.sentOps('disable')).toHaveLength(0);
   });
 });
+
+describe('calculated stores in general', () => {
+  test('a dependency that is used again is not torn down while recalculating', () => {
+    const trigger = createStore(0);
+    let starts = 0;
+    let stops = 0;
+    const dep = createStore(1, {
+      effect: () => {
+        starts++;
+        return () => stops++;
+      },
+    });
+    const calculated = createStore(({ use }) => use(trigger) + use(dep));
+
+    using _ = calculated.subscribe(() => undefined);
+    trigger.set(1);
+    trigger.set(2);
+    expect(calculated.get()).toBe(3);
+
+    expect(starts).toBe(1);
+    expect(stops).toBe(0);
+  });
+});
