@@ -4,11 +4,12 @@ import {
   applyChangeOps,
   diffDeep,
   isChangeOps,
+  type ChangeOp,
   toChangeOps,
   type ChangesInput,
 } from '@collection/changes';
 import { decodeMessages, encodeMessages } from '@collection/codec';
-import type { Collection } from '@collection/collection';
+import type { Collection, Projection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
 import {
   calcBuckets,
@@ -100,6 +101,8 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
    * @default logs to console.error
    */
   onError?: (error: unknown, context: string) => void;
+  /** Views of the collection that are served along with it - see `createProjection`. They share the store, the changelog and the write path. */
+  projections?: readonly Projection<TCollection, any, any, any>[];
 }
 
 export interface ServerLimits {
@@ -237,6 +240,10 @@ interface QueryState<TCollection extends Collection> {
 }
 
 interface ConnectionState<TCollection extends Collection> {
+  id: number;
+  connection: ServerConnection<GetParam<TCollection, 'user'>>;
+  /** For projections with a `project` function: what the user gets to see of stored items */
+  projected?: WeakMap<object, unknown>;
   queries: Map<string, QueryState<TCollection>>;
   q: Queue;
   /** Up to which change the connection has been told that it is up to date */
@@ -251,6 +258,10 @@ interface ConnectionState<TCollection extends Collection> {
 /** All connections that are subscribed to the same effective query. */
 interface Subscription<TCollection extends Collection> {
   query: GetParam<TCollection, 'query'>;
+  /** For projections: The query as the client has asked for it - it also has to match what the client gets to see */
+  raw: GetParam<TCollection, 'query'>;
+  /** For projections with a `project` function: Each connection has its own subscriptions */
+  state?: ConnectionState<TCollection>;
   connections: Map<ServerConnection<GetParam<TCollection, 'user'>>, number>;
   /**
    * Fingerprint of all items that match the query, kept up to date with every change that passes through this server.
@@ -268,6 +279,15 @@ type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<
 
 const MAX_TRACKED_CLIENTS = 10_000;
 
+/** What all servers of a collection and its projections share */
+interface ServerCore<TCollection extends Collection> {
+  isReady: boolean;
+  epoch: string;
+  log: Changelog<GetParam<TCollection, 'item'>>;
+}
+
+let nextConnectionId = 0;
+
 /** Thrown when the server writes an item that does not fit the schema of the collection. */
 export class CollectionValidationError extends Error {
   constructor(
@@ -283,10 +303,15 @@ export class ServerCollection<TCollection extends Collection> {
   /** Resolves when the store has been contacted and the server can process messages. */
   readonly ready: Promise<void>;
 
-  protected isReady = false;
   protected isDisposed = false;
-  protected epoch = '';
-  protected log: Changelog<GetParam<TCollection, 'item'>>;
+  protected core: ServerCore<TCollection>;
+  /** The server of the base collection - for projections */
+  protected root?: ServerCollection<any>;
+  protected projection?: Projection;
+  /** Servers of the projections */
+  protected views: ServerCollection<any>[] = [];
+  /** For projections without a `project` function: what clients get to see of stored items */
+  protected projected: WeakMap<object, unknown> = new WeakMap();
   protected connections: Map<
     ServerConnection<GetParam<TCollection, 'user'>>,
     ConnectionState<TCollection>
@@ -310,13 +335,30 @@ export class ServerCollection<TCollection extends Collection> {
       return { isLoaded: false, promise, resolve };
     })();
 
-  constructor(public readonly options: ServerCollectionOptions<TCollection>) {
+  /** @param internal - only used to create the servers of projections */
+  constructor(
+    public readonly options: ServerCollectionOptions<TCollection>,
+    internal?: { root: ServerCollection<any>; projection: Projection },
+  ) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+
+    if (internal) {
+      const { root, projection } = internal;
+      this.root = root;
+      this.projection = projection;
+      this.core = root.core;
+      this.ready = root.ready;
+      this.writeQueue = root.writeQueue;
+      this.mutations = root.mutations;
+      this.loadedState = root.loadedState;
+      return;
+    }
+
     const createLog = (seq?: number) =>
       new Changelog<GetParam<TCollection, 'item'>>(options.changelogSize ?? 1000, seq, {
         maxBytes: options.changelogMaxBytes ?? 10_000_000,
       });
-    this.log = createLog();
+    this.core = { isReady: false, epoch: '', log: createLog() };
 
     const init = (state: { epoch: string; seq: number }) => {
       this.epoch = state.epoch;
@@ -355,6 +397,49 @@ export class ServerCollection<TCollection extends Collection> {
       init(state);
       this.ready = Promise.resolve();
     }
+
+    for (const projection of options.projections ?? []) {
+      if (projection.base !== options.collection) {
+        throw new Error(
+          `Projection ${projection.domain} is not a projection of ${options.collection.domain}`,
+        );
+      }
+
+      this.views.push(
+        new ServerCollection(
+          {
+            ...options,
+            collection: projection,
+            projections: undefined,
+          } as ServerCollectionOptions<any>,
+          { root: this, projection },
+        ),
+      );
+    }
+  }
+
+  protected get isReady(): boolean {
+    return this.core.isReady;
+  }
+
+  protected set isReady(value: boolean) {
+    this.core.isReady = value;
+  }
+
+  protected get epoch(): string {
+    return this.core.epoch;
+  }
+
+  protected set epoch(value: string) {
+    this.core.epoch = value;
+  }
+
+  protected get log(): Changelog<GetParam<TCollection, 'item'>> {
+    return this.core.log;
+  }
+
+  protected set log(value: Changelog<GetParam<TCollection, 'item'>>) {
+    this.core.log = value;
   }
 
   get store(): CollectionStore<TCollection> {
@@ -423,6 +508,8 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     const state: ConnectionState<TCollection> = {
+      id: nextConnectionId++,
+      connection,
       queries: new Map(),
       q: queue(),
       sentSeq: this.log.end,
@@ -468,8 +555,15 @@ export class ServerCollection<TCollection extends Collection> {
     });
 
     const cancelClose = connection.onClose(cancel);
+    const cancelViews = this.views.map((view) => view.connect(connection));
 
-    return disposable(cancel);
+    return disposable(() => {
+      cancel();
+
+      for (const cancelView of cancelViews) {
+        cancelView();
+      }
+    });
   }
 
   /**
@@ -628,6 +722,10 @@ export class ServerCollection<TCollection extends Collection> {
     for (const connection of this.connections.keys()) {
       connection.send(this.options.collection.domain, encodeMessages([['resync']]));
     }
+
+    for (const view of this.views) {
+      view.resync();
+    }
   }
 
   dispose(): void {
@@ -642,6 +740,10 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     this.connections.clear();
+
+    for (const view of this.views) {
+      view.dispose();
+    }
   }
 
   [Symbol.dispose](): void {
@@ -795,14 +897,22 @@ export class ServerCollection<TCollection extends Collection> {
     let query: GetParam<TCollection, 'query'>;
 
     try {
-      if (collection.filter) {
-        let result = collection.filter['~standard'].validate(rawQuery);
+      // A projection's filters have to fit the projection and the base collection
+      for (const schema of [collection.filter, this.root?.options.collection.filter] as (
+        | Collection['filter']
+        | undefined
+      )[]) {
+        if (!schema) {
+          continue;
+        }
+
+        let result = schema['~standard'].validate(rawQuery);
         if (isPromise(result)) {
           result = await result;
         }
 
         if (result.issues) {
-          throw new Error(result.issues.map((issue) => issue.message).join(', '));
+          throw new Error(formatIssues(result.issues));
         }
 
         rawQuery = result.value;
@@ -838,7 +948,7 @@ export class ServerCollection<TCollection extends Collection> {
       key,
       raw,
       query,
-      hash: simpleHash(query),
+      hash: this.queryHash(query, raw, state),
       ac: new AbortController(),
       synced: false,
     };
@@ -864,7 +974,7 @@ export class ServerCollection<TCollection extends Collection> {
   ): Promise<void> {
     const { store } = this.options;
     const { signal } = queryState.ac;
-    const { key, query } = queryState;
+    const { key, query, raw } = queryState;
     const mode = this.options.verify ?? 'version';
     const chunkSize = this.options.chunkSize ?? 1000;
 
@@ -902,14 +1012,16 @@ export class ServerCollection<TCollection extends Collection> {
         const entry = net.get(id) ?? { matched: false, last: change };
         entry.last = change;
         entry.matched ||=
-          (!!change.old && matchesUntyped(change.old.item, query)) ||
-          (!!change.new && matchesUntyped(change.new.item, query));
+          (!!change.old && this.visible(change.old.item, query, raw, state) !== undefined) ||
+          (!!change.new && this.visible(change.new.item, query, raw, state) !== undefined);
         net.set(id, entry);
       }
 
       for (const { matched, last } of net.values()) {
-        if (last.new && matchesUntyped(last.new.item, query)) {
-          buffer.push(['update', last.new.item, last.new.v]);
+        const item = last.new ? this.visible(last.new.item, query, raw, state) : undefined;
+
+        if (last.new && item !== undefined) {
+          buffer.push(['update', item, last.new.v]);
         } else if (matched && !(last.new && this.matchesAny(state, last.new.item))) {
           buffer.push(['remove', last.id, last.seq]);
         }
@@ -925,7 +1037,7 @@ export class ServerCollection<TCollection extends Collection> {
     // Items that have vanished from the query are detected by comparing digests afterwards.
     // What the client has already received for its other queries, does not have to be sent again.
     const exclude =
-      since === null && !verify
+      since === null && !verify && !this.projection
         ? Array.from(state.queries.values())
             .filter((other) => other.synced && other !== queryState)
             .map((other) => other.query)
@@ -954,8 +1066,15 @@ export class ServerCollection<TCollection extends Collection> {
           return;
         }
 
+        // The store only knows the stored items - for projections, the query also has to match what the client gets to see
+        const item = this.projection ? this.visible(record.item, query, raw, state) : record.item;
+
+        if (item === undefined) {
+          continue;
+        }
+
         if (digestWhileStreaming) {
-          accumulator.add(entryHash(mode, this.toEntry(record)));
+          accumulator.add(entryHash(mode, this.toEntry(record, item)));
           maxVersion = Math.max(maxVersion, record.v);
         }
 
@@ -963,8 +1082,8 @@ export class ServerCollection<TCollection extends Collection> {
           break;
         }
 
-        buffer.push(['update', record.item, record.v]);
-        bufferBytes += estimateSize(record.item);
+        buffer.push(['update', item, record.v]);
+        bufferBytes += estimateSize(item);
         const writable = flush(chunkSize);
         if (writable) {
           await writable;
@@ -976,8 +1095,15 @@ export class ServerCollection<TCollection extends Collection> {
       }
     } else {
       for (const record of records) {
+        // The store only knows the stored items - for projections, the query also has to match what the client gets to see
+        const item = this.projection ? this.visible(record.item, query, raw, state) : record.item;
+
+        if (item === undefined) {
+          continue;
+        }
+
         if (digestWhileStreaming) {
-          accumulator.add(entryHash(mode, this.toEntry(record)));
+          accumulator.add(entryHash(mode, this.toEntry(record, item)));
           maxVersion = Math.max(maxVersion, record.v);
         }
 
@@ -985,8 +1111,8 @@ export class ServerCollection<TCollection extends Collection> {
           break;
         }
 
-        buffer.push(['update', record.item, record.v]);
-        bufferBytes += estimateSize(record.item);
+        buffer.push(['update', item, record.v]);
+        bufferBytes += estimateSize(item);
         const writable = flush(chunkSize);
         if (writable) {
           await writable;
@@ -1010,7 +1136,7 @@ export class ServerCollection<TCollection extends Collection> {
       digest = [mode, cached.count, cached.toString()];
     } else {
       if (!digestWhileStreaming) {
-        for (const entry of await this.listEntries(query)) {
+        for (const entry of await this.listEntries(queryState, state)) {
           accumulator.add(entryHash(mode, entry));
           maxVersion = Math.max(maxVersion, entry.v);
         }
@@ -1055,7 +1181,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     const mode = this.options.verify ?? 'version';
     const newCursor = this.cursor;
-    const entries = await this.listEntries(queryState.query);
+    const entries = await this.listEntries(queryState, state);
 
     // The client's state did not fit the fingerprint. In case that was the fingerprint's fault: Now that all entries are at hand, it is replaced.
     const subscription = this.subscriptions.get(queryState.hash);
@@ -1117,8 +1243,10 @@ export class ServerCollection<TCollection extends Collection> {
         record = await record;
       }
 
-      if (record && this.matchesAny(state, record.item)) {
-        messages.push(['update', record.item, record.v]);
+      const item = record ? this.visibleAny(state, record.item) : undefined;
+
+      if (record && item !== undefined) {
+        messages.push(['update', item, record.v]);
       } else {
         // If the item still exists, it is just not visible for this connection right now.
         // That only holds for its current version: It might become visible again without being changed, when another query is started.
@@ -1146,8 +1274,10 @@ export class ServerCollection<TCollection extends Collection> {
     for (const id of ids) {
       const record = await this.options.store.get(id);
 
-      if (record && this.matchesAny(state, record.item)) {
-        messages.push(['update', record.item, record.v]);
+      const item = record ? this.visibleAny(state, record.item) : undefined;
+
+      if (record && item !== undefined) {
+        messages.push(['update', item, record.v]);
       } else {
         messages.push(['remove', id, record ? record.v : this.log.end]);
       }
@@ -1156,18 +1286,36 @@ export class ServerCollection<TCollection extends Collection> {
     this.send(connection, messages);
   }
 
-  protected toEntry(record: StoreRecord<TCollection>): KeyedEntry<TCollection> {
+  /** @param item what the client gets to see of the record */
+  protected toEntry(
+    record: StoreRecord<TCollection>,
+    item: unknown = record.item,
+  ): KeyedEntry<TCollection> {
     const id = record.item[this.options.collection.id] as GetIdType<TCollection>;
-    return { id, key: simpleHash(id), v: record.v, item: record.item };
+    return { id, key: simpleHash(id), v: record.v, item };
   }
 
   protected async listEntries(
-    query: GetParam<TCollection, 'query'>,
+    queryState: QueryState<TCollection>,
+    state: ConnectionState<TCollection>,
   ): Promise<KeyedEntry<TCollection>[]> {
     const { store } = this.options;
+    const { query, raw } = queryState;
     const entries: KeyedEntry<TCollection>[] = [];
+    const add = (record: StoreRecord<TCollection>) => {
+      const item = this.projection ? this.visible(record.item, query, raw, state) : record.item;
 
-    if ((this.options.verify ?? 'version') === 'version' && store.listVersions) {
+      if (item !== undefined) {
+        entries.push(this.toEntry(record, item));
+      }
+    };
+
+    // For projections, what matches can only be told from the items
+    if (
+      (this.options.verify ?? 'version') === 'version' &&
+      store.listVersions &&
+      !this.projection
+    ) {
       for await (const { id, v } of await store.listVersions(query)) {
         entries.push({ id, key: simpleHash(id), v });
       }
@@ -1179,11 +1327,11 @@ export class ServerCollection<TCollection extends Collection> {
 
       if (Symbol.asyncIterator in records) {
         for await (const record of records) {
-          entries.push(this.toEntry(record));
+          add(record);
         }
       } else {
         for (const record of records) {
-          entries.push(this.toEntry(record));
+          add(record);
         }
       }
     }
@@ -1219,6 +1367,10 @@ export class ServerCollection<TCollection extends Collection> {
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     state: ConnectionState<TCollection>,
   ): void {
+    // What the user gets to see of the items might have changed as well
+    const reproject = !!this.projection?.project;
+    state.projected = undefined;
+
     for (const queryState of Array.from(state.queries.values())) {
       const query = this.authorize(connection, queryState.raw);
 
@@ -1228,9 +1380,9 @@ export class ServerCollection<TCollection extends Collection> {
         continue;
       }
 
-      const hash = simpleHash(query);
+      const hash = this.queryHash(query, queryState.raw, state);
 
-      if (hash === queryState.hash) {
+      if (hash === queryState.hash && !reproject) {
         continue;
       }
 
@@ -1244,6 +1396,10 @@ export class ServerCollection<TCollection extends Collection> {
       queryState.hash = hash;
       this.subscribe(connection, queryState);
 
+      if (reproject) {
+        this.subscriptions.get(hash)!.digest = undefined;
+      }
+
       this.send(connection, [['resync', queryState.key]]);
     }
   }
@@ -1254,6 +1410,8 @@ export class ServerCollection<TCollection extends Collection> {
   ): void {
     const subscription = this.subscriptions.get(queryState.hash) ?? {
       query: queryState.query,
+      raw: queryState.raw,
+      state: this.projection?.project ? this.connections.get(connection) : undefined,
       connections: new Map(),
     };
     subscription.connections.set(connection, (subscription.connections.get(connection) ?? 0) + 1);
@@ -1307,13 +1465,99 @@ export class ServerCollection<TCollection extends Collection> {
     state: ConnectionState<TCollection>,
     item: GetParam<TCollection, 'item'>,
   ): boolean {
+    return this.visibleAny(state, item) !== undefined;
+  }
+
+  /** @returns what the connection gets to see of a stored item - or undefined if it is not part of any of its queries */
+  protected visibleAny(
+    state: ConnectionState<TCollection>,
+    item: GetParam<TCollection, 'item'>,
+  ): unknown {
     for (const queryState of state.queries.values()) {
-      if (matchesUntyped(item, queryState.query)) {
-        return true;
+      const value = this.visible(item, queryState.query, queryState.raw, state);
+
+      if (value !== undefined) {
+        return value;
       }
     }
 
-    return false;
+    return undefined;
+  }
+
+  /**
+   * @returns what a connection gets to see of a stored item, if it is part of a query - otherwise undefined.
+   * For projections, the query also has to match what the client gets to see - so clients can't find out about hidden fields by filtering for them.
+   */
+  protected visible(
+    item: GetParam<TCollection, 'item'>,
+    query: GetParam<TCollection, 'query'>,
+    raw: GetParam<TCollection, 'query'>,
+    state: ConnectionState<TCollection> | undefined,
+  ): unknown {
+    if (!matchesUntyped(item, query)) {
+      return undefined;
+    }
+
+    if (!this.projection) {
+      return item;
+    }
+
+    const value = this.present(item, state);
+    return value !== undefined && matchesUntyped(value, raw) ? value : undefined;
+  }
+
+  /** @returns what a connection gets to see of a stored item - for projections. undefined if it does not fit the projection. */
+  protected present(
+    item: GetParam<TCollection, 'item'>,
+    state: ConnectionState<TCollection> | undefined,
+  ): unknown {
+    const { projection } = this;
+
+    if (!projection) {
+      return item;
+    }
+
+    const cache = projection.project ? (state!.projected ??= new WeakMap()) : this.projected;
+
+    if (cache.has(item)) {
+      return cache.get(item);
+    }
+
+    let value: unknown;
+
+    try {
+      const input = projection.project ? projection.project(item, state!.connection.user) : item;
+      const result = projection.schema['~standard'].validate(input);
+
+      if (isPromise(result)) {
+        throw new Error('The schema of a projection has to validate synchronously');
+      }
+
+      if (result.issues) {
+        throw new CollectionValidationError(projection.domain, result.issues);
+      }
+
+      value = stripUndefined(result.value);
+    } catch (error) {
+      this.reportError(error, 'Failed to project item');
+    }
+
+    cache.set(item, value);
+    return value;
+  }
+
+  /** Identifies the effective query. Connections with the same hash share match results and fingerprints. */
+  protected queryHash(
+    query: GetParam<TCollection, 'query'>,
+    raw: GetParam<TCollection, 'query'>,
+    state: ConnectionState<TCollection>,
+  ): string {
+    if (!this.projection) {
+      return simpleHash(query);
+    }
+
+    // What matches also depends on what the client asks for - and with a `project` function on who they are
+    return simpleHash([query, raw, this.projection.project ? state.id : null]);
   }
 
   ///////////////////////////////////////////////////////////////////////////////
@@ -1327,6 +1571,11 @@ export class ServerCollection<TCollection extends Collection> {
     const { collection, store } = this.options;
     const [op, mutationId, payload, baseVersion, conditional] = message;
     const [clientId, n] = mutationId;
+    const state = this.connections.get(connection);
+
+    if (!state) {
+      return;
+    }
 
     const ack = (v: number | null) => {
       this.send(connection, [['ack', mutationId, v]]);
@@ -1346,13 +1595,14 @@ export class ServerCollection<TCollection extends Collection> {
           const id = (payload as Record<string, unknown> | null)?.[collection.id];
           const current = await store.get(id as GetIdType<TCollection>);
 
-          if (current && deepEqual(current.item, payload)) {
+          if (current && deepEqual(this.present(current.item, state), payload)) {
             v = current.v;
           }
         } else if (op === 'update') {
           const current = await store.get(payload.id as GetIdType<TCollection>);
+          const shown = current && this.present(current.item, state);
 
-          if (current && deepEqual(current.item, applyChangeOps(current.item, payload.ops))) {
+          if (current && shown && deepEqual(shown, applyChangeOps(shown, payload.ops))) {
             v = current.v;
           }
         }
@@ -1368,6 +1618,11 @@ export class ServerCollection<TCollection extends Collection> {
       // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
       const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
       const writeOptions = checked ? { ifVersion: baseVersion } : undefined;
+
+      if (this.projection && op !== 'delete') {
+        await this.mutateProjection(connection, state, message, checked, ack, reject);
+        return;
+      }
 
       if (op === 'update') {
         const id = payload.id as GetIdType<TCollection>;
@@ -1525,6 +1780,127 @@ export class ServerCollection<TCollection extends Collection> {
     }
   }
 
+  /**
+   * A projection is written: What the client sends is parsed with the projection's schema and merged into the stored item.
+   * The result is validated against the schema of the base collection. Repeated if somebody else writes in the meantime.
+   */
+  protected async mutateProjection(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    [op, , payload, baseVersion]: CollectionUpMessage & { 0: 'put' | 'update' },
+    checked: boolean,
+    ack: (v: number | null) => void,
+    reject: (reason: RejectReason, text?: string) => void,
+  ): Promise<void> {
+    const projection = this.projection!;
+    const base = this.root!.options.collection;
+    const { store } = this.options;
+    const idKey = projection.id as string;
+    const id = (
+      op === 'update'
+        ? (payload as { id: unknown }).id
+        : (payload as Record<string, unknown> | null)?.[idKey]
+    ) as GetIdType<TCollection>;
+
+    const validate = async (schema: Collection['schema'], value: unknown) => {
+      let result = schema['~standard'].validate(value);
+      if (isPromise(result)) {
+        result = await result;
+      }
+
+      if (result.issues) {
+        reject('invalid', formatIssues(result.issues));
+        return undefined;
+      }
+
+      return result.value as Record<string, unknown>;
+    };
+
+    for (let attempt = 0; ; attempt++) {
+      const old = id === undefined || id === null ? null : await store.get(id);
+      let input: unknown = payload;
+
+      if (op === 'update') {
+        const shown = old ? this.present(old.item, state) : undefined;
+
+        if (!old || shown === undefined) {
+          reject('conflict', 'The item does not exist');
+          return;
+        }
+
+        try {
+          input = applyChangeOps(shown as object, (payload as { ops: ChangeOp[] }).ops);
+        } catch (error) {
+          reject('invalid', errorMessage(error));
+          return;
+        }
+      }
+
+      // Only what fits the projection gets through to `merge`
+      const parsed = await validate(projection.schema, input);
+
+      if (!parsed) {
+        return;
+      }
+
+      if (!deepEqual(parsed[idKey], id)) {
+        reject('invalid', 'The id of an item can not be changed');
+        return;
+      }
+
+      const merged = projection.merge
+        ? projection.merge(old?.item ?? null, parsed, connection.user)
+        : { ...old?.item, ...parsed };
+      const item = (await validate(base.schema, merged)) as
+        | GetParam<TCollection, 'item'>
+        | undefined;
+
+      if (!item) {
+        return;
+      }
+
+      if (!deepEqual(item[idKey as keyof typeof item], id)) {
+        reject('invalid', 'The id of an item can not be changed');
+        return;
+      }
+
+      if (!this.mayWrite(connection, old?.item ?? null, item)) {
+        reject('forbidden');
+        return;
+      }
+
+      if (checked && (old?.v ?? null) !== baseVersion) {
+        reject('conflict');
+        return;
+      }
+
+      if (old && deepEqual(old.item, item)) {
+        ack(old.v);
+        return;
+      }
+
+      const change = await store.put(item, { ifVersion: old?.v ?? null });
+
+      if (isConflict(change)) {
+        if (checked || attempt >= 5) {
+          reject('conflict');
+          return;
+        }
+
+        continue;
+      }
+
+      if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
+        ack(change.record.v);
+        return;
+      }
+
+      this.publish(change);
+      this.whenApplied(change.seq, () => ack(change.seq));
+      return;
+    }
+  }
+
   protected mayWrite(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     oldItem: GetParam<TCollection, 'item'> | null,
@@ -1556,6 +1932,10 @@ export class ServerCollection<TCollection extends Collection> {
 
   /** The store has lost track of changes. We can't tell what clients have missed, so they have to find out themselves. */
   protected async reset(): Promise<void> {
+    if (this.root) {
+      return this.root.reset();
+    }
+
     try {
       const state = await this.options.store.getState();
 
@@ -1567,14 +1947,22 @@ export class ServerCollection<TCollection extends Collection> {
       this.log.reset(state.epoch === this.epoch ? Math.max(state.seq, this.log.end) : state.seq);
       this.epoch = state.epoch;
 
-      for (const subscription of this.subscriptions.values()) {
-        subscription.digest = undefined;
-      }
-
+      this.dropDigests();
       this.resync();
       this.runWaiting();
     } catch (error) {
       this.reportError(error, 'Failed to reset');
+    }
+  }
+
+  /** Fingerprints can't be trusted anymore */
+  protected dropDigests(): void {
+    for (const subscription of this.subscriptions.values()) {
+      subscription.digest = undefined;
+    }
+
+    for (const view of this.views) {
+      view.dropDigests();
     }
   }
 
@@ -1587,6 +1975,11 @@ export class ServerCollection<TCollection extends Collection> {
 
   /** A change that was made through this node */
   protected publish(change: StoreChange<TCollection>): void {
+    if (this.root) {
+      this.root.publish(change);
+      return;
+    }
+
     this.applyChange(change);
 
     this.options.backplane?.publish(this.options.collection.domain, {
@@ -1600,7 +1993,9 @@ export class ServerCollection<TCollection extends Collection> {
    * Usually that is right away - unless earlier changes of other nodes have not arrived yet.
    */
   protected whenApplied(seq: number, callback: () => void): void {
-    if (seq <= this.log.end) {
+    if (this.root) {
+      this.root.whenApplied(seq, callback);
+    } else if (seq <= this.log.end) {
       callback();
     } else {
       this.waiting.push({ seq, callback });
@@ -1630,6 +2025,10 @@ export class ServerCollection<TCollection extends Collection> {
 
     for (const next of this.log.add(change)) {
       this.fanOut(next);
+
+      for (const view of this.views) {
+        view.fanOut(next);
+      }
     }
 
     this.runWaiting();
@@ -1645,10 +2044,7 @@ export class ServerCollection<TCollection extends Collection> {
           // Changes got lost. We can't tell what clients have missed, so they have to find out themselves.
           this.log.reset();
 
-          for (const subscription of this.subscriptions.values()) {
-            subscription.digest = undefined;
-          }
-
+          this.dropDigests();
           this.resync();
           this.runWaiting();
         }
@@ -1663,7 +2059,8 @@ export class ServerCollection<TCollection extends Collection> {
    */
   protected fanOut(change: Change<GetParam<TCollection, 'item'>>): void {
     type Connection = ServerConnection<GetParam<TCollection, 'user'>>;
-    const update = new Set<Connection>();
+    /** Connections that get the item - with the key of what they get to see of it */
+    const update = new Map<Connection, string>();
     const remove = new Set<Connection>();
 
     const mode = this.options.verify ?? 'version';
@@ -1672,27 +2069,35 @@ export class ServerCollection<TCollection extends Collection> {
     const hadOld = new Set<Connection>();
     const patches = (this.options.partialUpdates ?? true) && !!change.old && !!change.new;
 
-    for (const [hash, { query, connections, digest }] of this.subscriptions) {
-      const matchesNew = !!change.new && matchesUntyped(change.new.item, query);
+    // What clients get to see of the new item: the same for everyone - except for projections with a `project` function, where it depends on the user
+    const views = new Map<string, { item: unknown; state?: ConnectionState<TCollection> }>();
+
+    for (const [hash, { query, raw, connections, digest, state }] of this.subscriptions) {
+      const newItem = change.new ? this.visible(change.new.item, query, raw, state) : undefined;
+      const matchesNew = newItem !== undefined;
       // The old state matters if the item is not part of the query anymore, if a fingerprint has to be kept up to date - or for partial updates
-      const matchesOld =
-        (!matchesNew || !!digest || patches) &&
-        !!change.old &&
-        matchesUntyped(change.old.item, query);
+      const oldItem =
+        (!matchesNew || !!digest || patches) && change.old
+          ? this.visible(change.old.item, query, raw, state)
+          : undefined;
+      const matchesOld = oldItem !== undefined;
 
       if (digest) {
         if (matchesOld) {
-          digest.remove(entryHash(mode, this.toEntry(change.old!)));
+          digest.remove(entryHash(mode, this.toEntry(change.old!, oldItem)));
         }
 
         if (matchesNew) {
-          digest.add(entryHash(mode, this.toEntry(change.new!)));
+          digest.add(entryHash(mode, this.toEntry(change.new!, newItem)));
         }
       }
 
       if (matchesNew) {
+        const key = state ? String(state.id) : '';
+        views.set(key, { item: newItem, state });
+
         for (const connection of connections.keys()) {
-          update.add(connection);
+          update.set(connection, key);
 
           if (matchesOld && this.hasSynced(connection, hash)) {
             hadOld.add(connection);
@@ -1708,14 +2113,31 @@ export class ServerCollection<TCollection extends Collection> {
     // Encoded once, however many connections receive it
     const encode = (message: CollectionDownMessage) =>
       encodeMessages<CollectionDownMessage>([message])[0]!;
+    const encoded = new Map<
+      string,
+      { update: CollectionDownMessage; patch?: CollectionDownMessage | null }
+    >();
 
-    if (update.size > 0) {
-      const encoded = encode(['update', change.new!.item, change.new!.v]);
+    for (const [connection, key] of update) {
+      const view = views.get(key)!;
+      let entry = encoded.get(key);
+
+      if (!entry) {
+        entry = { update: encode(['update', view.item, change.new!.v]) };
+        encoded.set(key, entry);
+      }
+
       // Patches only go to connections that are known to have the previous version. Should that be wrong, the client asks for the item.
-      const patch = patches && hadOld.size > 0 ? this.encodePatch(change, encoded) : undefined;
+      if (patches && hadOld.has(connection)) {
+        if (entry.patch === undefined) {
+          const old = this.present(change.old!.item, view.state);
+          entry.patch =
+            (old !== undefined && this.encodePatch(change, old, view.item, entry.update)) || null;
+        }
 
-      for (const connection of update) {
-        this.sendChange(connection, patch && hadOld.has(connection) ? patch : encoded, change.seq);
+        this.sendChange(connection, entry.patch ?? entry.update, change.seq);
+      } else {
+        this.sendChange(connection, entry.update, change.seq);
       }
     }
 
@@ -1752,9 +2174,11 @@ export class ServerCollection<TCollection extends Collection> {
   /** @returns the change as `patch` - if that is smaller than the whole item */
   protected encodePatch(
     change: Change<GetParam<TCollection, 'item'>>,
+    oldItem: unknown,
+    newItem: unknown,
     encodedUpdate: CollectionDownMessage,
   ): CollectionDownMessage | undefined {
-    const ops = diffDeep(change.old!.item, change.new!.item);
+    const ops = diffDeep(oldItem as object, newItem as object);
 
     if (!ops) {
       return undefined;

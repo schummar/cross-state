@@ -574,6 +574,69 @@ const filter = createFilterSchema<Todo>({
 });
 ```
 
+## Projections
+
+Clients don't have to get the whole stored item. A projection defines what they get to see instead. It is defined next to the collection, in the code that clients and server share, and clients use it like any other collection:
+
+```ts
+import { createCollection, createProjection } from 'cross-state/collection';
+
+export const accounts = createCollection({
+  domain: 'accounts',
+  schema: Account, // { id, name, ownerId, secret }
+  id: 'id',
+  authorizeRead: 'disallow-all', // clients only get the projection
+});
+
+export const accountSummaries = createProjection(accounts, {
+  domain: 'accountSummaries',
+  schema: Account.omit({ secret: true, ownerId: true }),
+  authorizeRead: (user: User) => (user.isAdmin ? true : { ownerId: user.id }),
+  authorizeWrite: ({ oldItem, newItem }, user: User) =>
+    oldItem?.ownerId === user.id && newItem?.ownerId === user.id,
+});
+
+// Server: served along with the collection, from the same store
+const server = new ServerCollection({
+  collection: accounts,
+  store,
+  projections: [accountSummaries],
+});
+
+// Client
+const client = createClientCollection({ collection: accountSummaries, connection });
+```
+
+**Reading.** Without further options, the stored item is parsed with the projection's `schema`. That happens once per change, for all connections. Changes of hidden fields only move the version on: clients get an empty patch. Items that don't fit the schema are left out and reported through `onError`.
+
+For anything that depends on the user, pass `project`. Its result is parsed with `schema`, too:
+
+```ts
+export const accountsWithSecret = createProjection(accounts, {
+  domain: 'accountsWithSecret',
+  schema: Account.omit({ ownerId: true }).extend({ secret: Secret.or(z.object({})) }),
+  project: (item, user: User) => ({ ...item, secret: user.isAdmin ? item.secret : {} }),
+  merge: (item, projection, user: User) => ({
+    ...item!,
+    ...projection,
+    secret: user.isAdmin ? projection.secret : item!.secret,
+  }),
+  authorizeWrite: (_change, user: User) => !!user.isAdmin,
+});
+```
+
+`project` runs for each connection separately, and queries of different connections don't share any work. Use it where the schema alone is not enough.
+
+**Rules and filters.** `authorizeRead` and `authorizeWrite` of a projection see the stored items, so they can use hidden fields. The rules of the base collection don't apply to projections. A filter has to pass the `filter` schemas of the projection and of the base collection. Queries have to match the stored item _and_ what the client gets to see. So a client can't find out about hidden values by filtering for them.
+
+**Writing.** Whatever a client writes is parsed with the projection's `schema` first. Only what fits gets through. Use a schema that drops unknown fields, like zod objects do by default, but not with `.passthrough()`. Then `merge(item, projection, user)` builds the stored item: `item` is the stored one, or `null` when creating. The default is a shallow `{ ...item, ...projection }`. Write `merge` yourself for nested objects and for new items, because the default can't fill in hidden fields. The result is validated with the base collection's schema and checked with `authorizeWrite`.
+
+- `update` applies the changes to what the client sees of the stored item, then merges.
+- `put` replaces the visible fields and keeps the hidden ones.
+- `delete` works as usual.
+
+If somebody else writes in between, the write is repeated on top of that.
+
 ## Offline and persistence
 
 Pass a storage, and the client becomes local-first:
@@ -839,6 +902,7 @@ new ServerCollection({ collection, store, ...options });
 | `backplane`         | -                 | connects multiple nodes                                                                            |
 | `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable  |
 | `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate    |
+| `projections`       | `[]`              | projections of the collection that are served along with it - see [Projections](#projections)      |
 | `limits`            | see below         | protection against clients that misbehave                                                          |
 | `onError`           | `console.error`   | `(error, context) => void` for errors that no caller gets to see, e.g. a failed start              |
 
@@ -976,5 +1040,9 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **Patches only reach clients that are known to have the previous version.** Items that enter a query, and clients whose query is still syncing, get the whole item. Arrays are patched only when entries are appended; any other change to an array sends the whole array.
 - **Compression is up to the transport.** `COLLECTION_DEFLATE` is a recommendation for `ws`; other servers (e.g. behind a proxy that terminates WebSockets) have to enable permessage-deflate themselves.
 - **Backpressure needs a transport that reports when data is sent.** `WebSocketServerConnection` does (with `ws`); other connections can implement `whenWritable()`, otherwise chunks are produced as fast as the store delivers them.
+- **Projections are top-level views, not field selections per query.** A client gets one shape per projection. For a list view and a detail view, define two projections. Each one has its own cache on the client.
+- **Projections cost more on revalidation.** Their fingerprints are worked out from whole items, because whether an item matches depends on what the client gets to see. With `project`, every connection is also projected and matched on its own.
+- **A change of hidden fields is still a change.** It moves the version on, so with `rejectStale` a pending write from a projection client conflicts with it.
+- **Projection schemas have to validate synchronously.**
 - **A refused WebSocket upgrade (HTTP 401/403) still looks like being offline** to browsers. Accept the socket and close it with `CLOSE_UNAUTHORIZED` / `CLOSE_FORBIDDEN` instead.
 - **Clearing the storage reaches other tabs through `BroadcastChannel`.** Where it is not available, other tabs only notice on their next start.

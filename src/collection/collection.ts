@@ -54,3 +54,75 @@ export function createCollection<
 >(collection: Collection<TDomain, TItem, TId, TUser>): Collection<TDomain, TItem, TId, TUser> {
   return collection;
 }
+
+type BaseItem<TBase extends Collection> =
+  TBase extends Collection<any, infer TItem> ? TItem : never;
+type BaseId<TBase extends Collection> = TBase extends Collection<any, any, infer TId> ? TId : never;
+type BaseUser<TBase extends Collection> =
+  TBase extends Collection<any, any, any, infer TUser> ? TUser : never;
+
+export interface ProjectionOptions<
+  TBase extends Collection,
+  TDomain extends string,
+  TItem extends object,
+  TUser = BaseUser<TBase>,
+> {
+  /** Unique name of the projection. Clients use it like the domain of a collection. */
+  domain: TDomain;
+  /**
+   * What clients get to see of an item. Required: Whatever clients write is parsed with it before it is merged into the stored item,
+   * so they can't smuggle in anything else. Use a schema that drops unknown fields (like zod objects by default, but not `.passthrough()`).
+   */
+  schema: StandardSchemaV1<any, TItem>;
+  /** Validates the filters that clients send - in addition to the `filter` of the base collection. */
+  filter?: StandardSchemaV1<any, Filter<TItem>>;
+  /**
+   * Turns a stored item into what a user gets to see. The result is parsed with `schema`.
+   * Without it, the stored item is parsed with `schema` - that is only done once per change, for all connections.
+   */
+  project?: (item: BaseItem<TBase>, user: TUser) => unknown;
+  /**
+   * Turns what a user has written back into a stored item. `item` is the stored item, or null if it is about to be created.
+   * `projection` has been parsed with `schema`. The result is validated with the schema of the base collection.
+   * @default (item, projection) => ({ ...item, ...projection }) - a shallow merge
+   */
+  merge?: (item: BaseItem<TBase> | null, projection: TItem, user: TUser) => BaseItem<TBase>;
+  /** Decides what a user can read - as a filter on the stored items. Runs on the server only. @default 'allow-all' */
+  authorizeRead?: AuthorizeAll | ((user: TUser) => Filter<BaseItem<TBase>> | boolean);
+  /** Decides what a user can write - with the stored items before and after the change. Runs on the server only. @default 'disallow-all' */
+  authorizeWrite?:
+    | AuthorizeAll
+    | ((change: WriteAuthorization<BaseItem<TBase>>, user: TUser) => boolean);
+}
+
+/** A view of a collection: Clients use it like a collection, the server derives it from the base collection. */
+export type Projection<
+  TBase extends Collection = Collection,
+  TDomain extends string = any,
+  TItem extends object = any,
+  TUser = BaseUser<TBase>,
+> = Collection<TDomain, TItem, Extract<BaseId<TBase>, keyof TItem>, TUser> & {
+  base: TBase;
+  project?: (item: any, user: any) => unknown;
+  merge?: (item: any, projection: any, user: any) => any;
+};
+
+/**
+ * Defines what clients get to see of a collection - instead of the full items. Serve it with the `projections` option of the base collection's server.
+ * Clients use it like any other collection.
+ */
+export function createProjection<
+  TBase extends Collection,
+  TDomain extends string,
+  TItem extends object,
+  TUser = BaseUser<TBase>,
+>(
+  base: TBase,
+  options: ProjectionOptions<TBase, TDomain, TItem, TUser>,
+): Projection<TBase, TDomain, TItem, TUser> {
+  return { ...options, id: base.id, base } as unknown as Projection<TBase, TDomain, TItem, TUser>;
+}
+
+export function isProjection(collection: Collection): collection is Projection {
+  return 'base' in collection && !!(collection as { base?: unknown }).base;
+}
