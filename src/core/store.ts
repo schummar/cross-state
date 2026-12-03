@@ -119,57 +119,29 @@ export class Store<T> {
   }
 
   get(): T {
-    let previous: CalculatedValue<T> | undefined;
+    // An outdated value is stopped after the new one has been calculated: Dependencies that are used again stay subscribed in between
+    let previous = this.stale;
+    this.stale = undefined;
 
     if (!this.calculatedValue?.check()) {
-      // Stopped after the new value has been calculated: Dependencies that are used again stay subscribed in between
-      previous = this.calculatedValue;
+      if (this.calculatedValue) {
+        previous?.stop();
+        previous = this.calculatedValue;
+      }
       this.calculatedValue = undefined;
     }
 
-    if (!this.calculatedValue) {
-      previous ??= this.takeStale();
-      try {
-        this.calculatedValue = calculatedValue(this, this.notify);
-      } finally {
-        previous?.stop();
-      }
+    try {
+      this.calculatedValue ??= calculatedValue(this, this.notify);
+    } finally {
+      previous?.stop();
     }
 
     return this.calculatedValue.value;
   }
 
-  /** A value that has been invalidated while the store is active. Its dependencies stay subscribed until it has been recalculated. */
+  /** A value that has been invalidated while the store is active - kept until the next calculation or the end of the tick. */
   protected stale?: CalculatedValue<T>;
-
-  protected takeStale(): CalculatedValue<T> | undefined {
-    const { stale } = this;
-    this.stale = undefined;
-    return stale;
-  }
-
-  protected dropCalculated(): void {
-    const current = this.calculatedValue;
-
-    if (!current || current === this.defaultValue) {
-      return;
-    }
-
-    if (!this.isActive()) {
-      current.stop();
-      return;
-    }
-
-    // Kept until the next calculation - or until the end of this tick, if nobody asks for the value
-    this.takeStale()?.stop();
-    this.stale = current;
-    queueMicrotask(() => {
-      if (this.stale === current) {
-        this.stale = undefined;
-        current.stop();
-      }
-    });
-  }
 
   set(update: Update<T>): void;
 
@@ -203,7 +175,24 @@ export class Store<T> {
       this.calculatedValue?.invalidateDependencies(recursive);
     }
 
-    this.dropCalculated();
+    const current = this.calculatedValue;
+    this.stale?.stop();
+    this.stale = undefined;
+
+    if (current && current !== this.defaultValue) {
+      if (this.isActive()) {
+        this.stale = current;
+        queueMicrotask(() => {
+          if (this.stale === current) {
+            this.stale = undefined;
+            current.stop();
+          }
+        });
+      } else {
+        current.stop();
+      }
+    }
+
     this.calculatedValue = this.defaultValue;
     this.notify();
   }

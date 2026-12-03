@@ -47,10 +47,9 @@ describe('onError', () => {
     const onError = vi.fn();
     const server = new ServerCollection({
       collection: emailCollection,
-      store: {
-        ...new InMemoryStore({ collection: emailCollection }),
+      store: Object.assign(new InMemoryStore({ collection: emailCollection }), {
         getState: () => Promise.reject(new Error('Database down')),
-      } as unknown as InMemoryStore<typeof emailCollection>,
+      }),
       onError,
     });
 

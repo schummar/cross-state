@@ -8,7 +8,7 @@ import { describe, expect, test } from 'vite-plus/test';
 
 describe('clearing the storage', () => {
   test('a client forgets everything and starts over with the server', async () => {
-    const { server, createPeer } = setup();
+    const { createPeer } = setup();
     const storage = new TestStorage();
     const peer = createPeer(undefined, { storage, storageKey: 'user-1:' });
     const query = peer.client.getQuery({});

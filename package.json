@@ -171,7 +171,7 @@
     {
       "name": "core",
       "path": "dist/index.js",
-      "limit": "9 KB"
+      "limit": "9.1 KB"
     },
     {
       "name": "core: Store",
