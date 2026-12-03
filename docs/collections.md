@@ -388,7 +388,20 @@ await todoServer.update('42', { done: true });
 await todoServer.delete('42');
 ```
 
-Changes made this way reach all clients like any other change. They are not subject to `authorizeWrite`.
+Changes made this way reach all clients like any other change. They are not subject to `authorizeWrite`, but they are validated against the schema: an invalid item is not stored, and the call throws a `CollectionValidationError` that names the fields. Fields that are `undefined` are left out.
+
+**Writing what is already there costs nothing.** If the stored item equals the one you write, nothing is written, no version is taken and no client hears about it - `put` just returns the stored record. The same goes for an `update` that changes nothing. So a job that mirrors data from elsewhere can simply write everything, every time, without reading and comparing first.
+
+**Write many items at once** with `putMany` and `deleteMany`:
+
+```ts
+await todoServer.putMany(todosFromGit); // validated first, then written
+await todoServer.deleteMany(['41', '42']);
+```
+
+With `MongoStore`, a batch is one transaction (per 1000 writes, see `batchSize`): one read for all items, one block of sequence numbers for those that actually changed, one bulk write. Clients get all changes of a batch in one message per connection. Other stores write the items one by one, unless they implement `writeMany` (see [Custom stores](#custom-stores)).
+
+As a rough guide, measured against a local MongoDB with items of about 1.7 kB: 500 single `put`s take about 2 s, 500 unchanged single `put`s about 0.25 s, and a `putMany` of 500 items about 50 ms, changed or not.
 
 ## Authorization
 
@@ -685,11 +698,12 @@ Documents are your items, unchanged, plus a version field (`_v`). The id of an i
 | `metaCollection` | `'cross-state.meta'`              | Collection that holds one small document per collection: its sequence counter             |
 | `setup`          | `true`                            | Create the collection and the index on the version field, and enable pre- and post-images |
 | `onError`        |                                   | Called when the change stream fails. It is re-opened and clients revalidate.              |
+| `batchSize`      | `1000`                            | How many writes of a `putMany` / `deleteMany` go into one transaction                     |
 
 Things to know:
 
 - **Set a `filter` schema.** Without it, clients can filter on every field that is stored in a document - also on fields that your item schema would never send to them. See [Filter validation](#filter-validation).
-- **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers.
+- **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers - use `putMany` for bulk writes. Writes that change nothing don't take a sequence number and are answered without a transaction.
 - **Pre- and post-images are required** (`changeStreamPreAndPostImages`). They are how a server learns what a document looked like before somebody else changed it - which tells whose queries it has left. The store enables them itself if the database user is allowed to (`collMod`, e.g. the `dbAdmin` role). Otherwise prepare the collection once, or the store refuses to start:
 
   ```js
@@ -706,17 +720,20 @@ Things to know:
 new ServerCollection({ collection, store, ...options });
 ```
 
-| Option              | Default           | Meaning                                                                                           |
-| ------------------- | ----------------- | ------------------------------------------------------------------------------------------------- |
-| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query                                |
-| `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                   |
-| `verify`            | `'version'`       | what revalidation covers: `'version'` (ids and versions) or `'content'`                           |
-| `writePolicy`       | `'lastWriteWins'` | or `'rejectStale'`                                                                                |
-| `backplane`         | -                 | connects multiple nodes                                                                           |
-| `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable |
-| `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate   |
+| Option              | Default           | Meaning                                                                                            |
+| ------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
+| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query                                 |
+| `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                    |
+| `changelogMaxBytes` | `10_000_000`      | how much memory the changelog may take (estimated from the items); older changes are dropped first |
+| `partialUpdates`    | `true`            | send only what has changed of an item to clients that have its previous version, when smaller      |
+| `verify`            | `'version'`       | what revalidation covers: `'version'` (ids and versions) or `'content'`                            |
+| `writePolicy`       | `'lastWriteWins'` | or `'rejectStale'`                                                                                 |
+| `backplane`         | -                 | connects multiple nodes                                                                            |
+| `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable  |
+| `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate    |
+| `limits`            | see below         | protection against clients that misbehave                                                          |
 
-| `limits` | see below | protection against clients that misbehave |
+**Memory.** Each changelog entry holds the item before and after the change - roughly twice the size of the item in memory (about 4 kB for an item whose JSON is 1.7 kB). With the defaults that is up to 1000 entries or 10 MB per collection and node, whichever is reached first. A smaller log costs nothing but more revalidations after reconnects.
 
 `server.dispose()` stops timers and the backplane subscription.
 
@@ -792,14 +809,22 @@ interface CollectionStore {
   getState(): { epoch: string; seq: number };
   list(filter, since: number | null): Iterable<{ item; v: number }>; // matching items with v > since
   get(id): { item; v: number } | null;
-  put(item, options?: { ifVersion?: number | null }): Change | { conflict: true };
+  put(
+    item,
+    options?: { ifVersion?: number | null; skipUnchanged?: boolean },
+  ): Change | { conflict: true } | { unchanged: true; record: { item; v: number } };
   delete(id, options?: { ifVersion?: number | null }): Change | { conflict: true } | null;
+  writeMany?(
+    writes: ({ type: 'put'; item; options? } | { type: 'delete'; id; options? })[],
+  ): Result[]; // optional, for batches
   listVersions?(filter): Iterable<{ id; v: number }>; // optional, speeds up revalidation
   watch?(listener: (event: Change | 'reset') => void): () => void; // optional, see below
 }
 ```
 
 All methods may be async, `list` may return an async iterable. `epoch` identifies the lifetime of the sequence: it has to change whenever versions can not be compared with earlier ones anymore, e.g. after restoring a backup.
+
+`skipUnchanged` asks the store not to write an item that it already holds like that. A store that ignores the option still works - it just writes and notifies every time. `writeMany` takes the writes of a batch, returns one result per write as `put` and `delete` would, and gives the changes consecutive sequence numbers in their order. Without it, the server writes the items of a batch one by one.
 
 A store that notices changes itself - whoever made them - can report them through `watch`, in the order of their sequence numbers. Servers then need no backplane. `'reset'` tells them that the store has lost track, which makes clients revalidate.
 
@@ -808,6 +833,8 @@ A store that notices changes itself - whoever made them - can report them throug
 **Versions.** Every change gets the next number of a sequence that is shared by the whole collection. An item's version is the number of its latest change. A client remembers how far it has come - its cursor - per query.
 
 **Live changes.** The server evaluates each change against the queries of each connection. If the new state matches, the item is sent. If only the old state matched, the client is told to remove it. That is how deletes, items leaving a query and permission changes look the same to a client.
+
+If the client already has the previous version - its query matched before and is in sync - and the change is smaller than the item, only the change is sent: the fields that differ, as paths into nested objects, and for arrays that only got longer just the new entries. A job with a growing history sends one line per progress tick instead of the whole job (about 130 bytes instead of 2-4.6 kB in the benchmark). Should the client have another version after all, it asks for the whole item. Changes that happen at the same time, like those of a batch, reach each connection in one message.
 
 **Catching up** happens in up to three steps, cheapest first:
 
