@@ -426,6 +426,15 @@ await todoServer.deleteMany(['41', '42']);
 
 With `MongoStore`, a batch is one transaction (per 1000 writes, see `batchSize`): one read for all items, one block of sequence numbers for those that actually changed, one bulk write. Clients get all changes of a batch in one message per connection. Other stores write the items one by one, unless they implement `writeMany` (see [Custom stores](#custom-stores)).
 
+**Reading on the server** goes through the server collection, too - without `authorizeRead`, since it is the server's own code:
+
+```ts
+const todo = await todoServer.get('42'); // the item or null
+const open = await todoServer.list({ done: false }); // all matching items
+```
+
+**Has the collection ever been filled?** A fresh, empty store and a store whose items have all been deleted look alike to clients: both give an empty, synced query. `server.isLoaded` tells whether anything has ever been written to the collection - in this run or an earlier one, since the store's sequence is persistent - and `await server.loaded` waits for it. Useful for health checks, or to hold back connections until a first import has run.
+
 As a rough guide, measured against a local MongoDB with items of about 1.7 kB: 500 single `put`s take about 2 s, 500 unchanged single `put`s about 0.25 s, and a `putMany` of 500 items about 50 ms, changed or not.
 
 ## Authorization
@@ -474,6 +483,42 @@ Call it on any change of the user; it is cheap. Each collection works out the ru
 - If the user may not read anything anymore, the query ends with the error `'Forbidden'`.
 
 The rule itself is never sent to the client. Write rules need nothing: `authorizeWrite` is evaluated for each write with the current user. To end a session altogether, call `connection.close()`.
+
+### Sessions
+
+A connection belongs to whoever opened it, for as long as it is open - nothing ties it to the session it was authenticated with. Tie it yourself:
+
+- **Expiry.** `connection.expireAt(session.expiresAt)` closes the connection with `CLOSE_UNAUTHORIZED` when the session runs out. Call it again when the session is extended, `expireAt(null)` cancels it.
+- **Sign-out.** Keep the connections per session and close them when the session ends:
+
+```ts
+const connections = new Map<string, Set<ServerConnection>>();
+
+wss.on('connection', (socket, request) => {
+  const session = getSession(request); // your own logic
+  const connection = new WebSocketServerConnection(socket, session?.user);
+
+  if (!session) {
+    connection.close(CLOSE_UNAUTHORIZED, 'Not signed in');
+    return;
+  }
+
+  connection.expireAt(session.expiresAt);
+  const set = connections.get(session.id) ?? new Set();
+  connections.set(session.id, set.add(connection));
+  connection.onClose(() => set.delete(connection));
+  hub.connect(connection);
+});
+
+function onSignOut(sessionId: string) {
+  for (const connection of connections.get(sessionId) ?? []) {
+    connection.close(CLOSE_UNAUTHORIZED, 'Signed out');
+  }
+  connections.delete(sessionId);
+}
+```
+
+The client then stops reconnecting until `connection.retry()` is called - typically after the next sign-in. To wipe what the client has stored, see [Signing out](#signing-out).
 
 ### Filter validation
 
@@ -759,6 +804,7 @@ new ServerCollection({ collection, store, ...options });
 | `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable  |
 | `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate    |
 | `limits`            | see below         | protection against clients that misbehave                                                          |
+| `onError`           | `console.error`   | `(error, context) => void` for errors that no caller gets to see, e.g. a failed start              |
 
 **Memory.** Each changelog entry holds the item before and after the change - roughly twice the size of the item in memory (about 4 kB for an item whose JSON is 1.7 kB). With the defaults that is up to 1000 entries or 10 MB per collection and node, whichever is reached first. A smaller log costs nothing but more revalidations after reconnects.
 
