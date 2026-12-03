@@ -7,16 +7,23 @@ import type {
   StoreEvent,
   StoreRecord,
   StoreState,
+  StoreUnchanged,
+  StoreWrite,
   StoreWriteOptions,
+  StoreWriteResult,
 } from '@collection/store';
+import { stripUndefined } from '@collection/store';
 import type { GetIdType, GetParam } from '@collection/types';
+import { deepEqual } from '@lib/equals';
 import { simpleHash } from '@lib/hash';
 import { isPlainObject } from '@lib/helpers';
 import type {
   ChangeStream,
   ChangeStreamDocument,
+  AnyBulkWriteOperation,
   ClientSession,
   Collection as MongoCollection,
+  Db,
   Document,
   MongoClient,
   Timestamp,
@@ -48,6 +55,10 @@ export interface MongoStoreOptions<TCollection extends Collection> {
   setup?: boolean;
   /** Called when the change stream fails. It is re-opened automatically. */
   onError?: (error: unknown) => void;
+  /** How many writes of a batch (`writeMany`) go into one transaction. Larger batches are split.
+   * @default 1000
+   */
+  batchSize?: number;
 }
 
 interface MetaDocument {
@@ -120,7 +131,7 @@ export class MongoStore<
   protected outside: Map<string, Document | undefined> = new Map();
 
   constructor(public readonly options: MongoStoreOptions<TCollection>) {
-    const db = options.client.db(options.db);
+    const db = this.db();
     this.name = options.name ?? options.collection.domain;
     this.coll = db.collection(this.name);
     this.meta = db.collection<MetaDocument>(options.metaCollection ?? 'cross-state.meta');
@@ -131,9 +142,20 @@ export class MongoStore<
   // Setup
   ///////////////////////////////////////////////////////////////////////////////
 
+  /**
+   * The store reads its own writes and writes in transactions, so it always talks to the primary - whatever the client's read preference is.
+   * `undefined` fields are left out instead of being stored as null.
+   */
+  protected db(): Db {
+    return this.options.client.db(this.options.db, {
+      readPreference: 'primary',
+      ignoreUndefined: true,
+    });
+  }
+
   protected init(): Promise<{ state: StoreState; startAt?: Timestamp }> {
     this.ready ??= (async () => {
-      const db = this.options.client.db(this.options.db);
+      const db = this.db();
 
       if (this.options.setup ?? true) {
         await db.createCollection(this.name).catch((error) => {
@@ -182,7 +204,13 @@ export class MongoStore<
     if (this.ready) {
       await this.ready;
       const meta = await this.meta.findOne({ _id: this.name });
-      return { epoch: meta!.epoch, seq: meta!.seq };
+
+      if (meta) {
+        return { epoch: meta.epoch, seq: meta.seq };
+      }
+
+      // The meta document is gone, e.g. because the database was dropped. Start over with a new epoch.
+      this.ready = undefined;
     }
 
     return (await this.init()).state;
@@ -254,11 +282,17 @@ export class MongoStore<
   ///////////////////////////////////////////////////////////////////////////////
 
   /**
-   * All writes are transactions that start with taking the next sequence number.
+   * All writes are transactions that take their sequence numbers from a counter.
    * Since they all touch the same counter, they are executed one after another - so the order of sequence numbers is the order of changes.
+   * Writes that turn out to change nothing don't take a sequence number - and don't block the counter.
    */
   protected async transaction<T>(
-    action: (seq: number, session: ClientSession, abort: () => never) => Promise<T>,
+    action: (
+      session: ClientSession,
+      /** Takes `count` sequence numbers and returns the first of them. */
+      takeSeq: (count?: number) => Promise<number>,
+      abort: () => never,
+    ) => Promise<T>,
   ): Promise<T | typeof ABORT> {
     await this.init();
 
@@ -268,15 +302,31 @@ export class MongoStore<
 
     try {
       return await this.options.client.withSession((session) =>
-        session.withTransaction(async () => {
-          const meta = await this.meta.findOneAndUpdate(
-            { _id: this.name },
-            { $inc: { seq: 1 } },
-            { session, returnDocument: 'after' },
-          );
+        session.withTransaction(
+          async () => {
+            const takeSeq = async (count = 1) => {
+              const meta = await this.meta.findOneAndUpdate(
+                { _id: this.name },
+                { $inc: { seq: count } },
+                { session, returnDocument: 'after' },
+              );
 
-          return action(meta!.seq, session, abort);
-        }),
+              if (!meta) {
+                // Recreated with a new epoch on the next access
+                this.ready = undefined;
+                throw new Error(
+                  `MongoStore: The meta document of "${this.name}" in "${this.meta.collectionName}" is missing - was the database dropped? ` +
+                    `It is created again with a new epoch: Retry the write.`,
+                );
+              }
+
+              return meta.seq - count + 1;
+            };
+
+            return action(session, takeSeq, abort);
+          },
+          { readPreference: 'primary' },
+        ),
       );
     } catch (error) {
       if (error === ABORT) {
@@ -287,64 +337,162 @@ export class MongoStore<
     }
   }
 
+  protected toDocument(item: GetParam<TCollection, 'item'>, v: number): Document {
+    const id = item[this.options.collection.id];
+    return { ...stripUndefined(item), _id: id, [this.versionField]: v };
+  }
+
   async put(
     item: GetParam<TCollection, 'item'>,
     options?: StoreWriteOptions,
-  ): Promise<StoreChange<TCollection> | StoreConflict> {
-    const id = item[this.options.collection.id];
+  ): Promise<
+    StoreChange<TCollection> | StoreConflict | StoreUnchanged<GetParam<TCollection, 'item'>>
+  > {
+    if (options?.skipUnchanged && options.ifVersion === undefined) {
+      // Most writes of periodic producers change nothing. Those are answered without a transaction.
+      await this.init();
+      const document = await this.coll.findOne({ _id: item[this.options.collection.id] });
+      const old = document ? this.toRecord(document) : null;
 
-    const change = await this.transaction(async (seq, session, abort) => {
-      const old = await this.coll.findOne({ _id: id }, { session });
-      const oldRecord = old ? this.toRecord(old) : null;
-
-      if (options?.ifVersion !== undefined && (oldRecord?.v ?? null) !== options.ifVersion) {
-        return abort();
+      if (old && deepEqual(old.item, stripUndefined(item))) {
+        return { unchanged: true, record: old };
       }
+    }
 
-      await this.coll.replaceOne(
-        { _id: id },
-        { ...item, _id: id, [this.versionField]: seq },
-        { upsert: true, session },
-      );
-
-      return { seq, id, old: oldRecord, new: { item, v: seq } } as StoreChange<TCollection>;
-    });
-
-    return change === ABORT ? { conflict: true } : change;
+    const [result] = await this.writeMany([{ type: 'put', item, options }]);
+    return result as Exclude<StoreWriteResult<TCollection>, null>;
   }
 
   async delete(
     id: GetIdType<TCollection>,
     options?: StoreWriteOptions,
   ): Promise<StoreChange<TCollection> | StoreConflict | null> {
-    let conflict = false;
+    const [result] = await this.writeMany([{ type: 'delete', id, options }]);
+    return result as StoreChange<TCollection> | StoreConflict | null;
+  }
 
-    const change = await this.transaction(async (seq, session, abort) => {
-      const old = await this.coll.findOne({ _id: id }, { session });
+  /** Writes in one transaction per `batchSize` writes: one read for all items, one block of sequence numbers, one bulk write. */
+  async writeMany(
+    writes: readonly StoreWrite<TCollection>[],
+  ): Promise<StoreWriteResult<TCollection>[]> {
+    const batchSize = Math.max(1, this.options.batchSize ?? 1000);
+    const results: StoreWriteResult<TCollection>[] = [];
 
-      if (!old) {
-        return abort();
+    for (let index = 0; index < writes.length; index += batchSize) {
+      results.push(...(await this.writeBatch(writes.slice(index, index + batchSize))));
+    }
+
+    return results;
+  }
+
+  protected async writeBatch(
+    writes: readonly StoreWrite<TCollection>[],
+  ): Promise<StoreWriteResult<TCollection>[]> {
+    const idField = this.options.collection.id;
+    const idOf = (write: StoreWrite<TCollection>) =>
+      write.type === 'put' ? write.item[idField] : write.id;
+
+    const result = await this.transaction(async (session, takeSeq) => {
+      const current = new Map<string, StoreRecord<TCollection> | null>();
+      const ids = writes.map(idOf);
+
+      for await (const document of this.coll.find({ _id: { $in: ids } }, { session })) {
+        current.set(simpleHash(document._id), this.toRecord(document));
       }
 
-      const oldRecord = this.toRecord(old);
+      // Decide what each write does, as if they were executed one after another
+      const planned: {
+        index: number;
+        old: StoreRecord<TCollection> | null;
+        write: StoreWrite<TCollection>;
+      }[] = [];
+      const results: StoreWriteResult<TCollection>[] = [];
 
-      if (options?.ifVersion !== undefined && oldRecord.v !== options.ifVersion) {
-        conflict = true;
-        return abort();
+      for (const [index, write] of writes.entries()) {
+        const key = simpleHash(idOf(write));
+        const old = current.get(key) ?? null;
+        const ifVersion = write.options?.ifVersion;
+
+        if (write.type === 'put') {
+          if (ifVersion !== undefined && (old?.v ?? null) !== ifVersion) {
+            results.push({ conflict: true });
+            continue;
+          }
+
+          const item = stripUndefined(write.item);
+
+          if (write.options?.skipUnchanged && old && deepEqual(old.item, item)) {
+            results.push({ unchanged: true, record: old });
+            continue;
+          }
+
+          planned.push({ index, old, write: { ...write, item } });
+          current.set(key, { item, v: 0 });
+        } else {
+          if (!old) {
+            results.push(null);
+            continue;
+          }
+
+          if (ifVersion !== undefined && old.v !== ifVersion) {
+            results.push({ conflict: true });
+            continue;
+          }
+
+          planned.push({ index, old, write });
+          current.set(key, null);
+        }
+
+        results.push(null);
       }
 
-      // The document leaves with the sequence number of its deletion, so everyone who watches can tell when it happened
-      await this.coll.updateOne(
-        { _id: id },
-        { $set: { [this.versionField]: seq, [DELETED]: true } },
-        { session },
-      );
-      await this.coll.deleteOne({ _id: id }, { session });
+      if (planned.length === 0) {
+        return results;
+      }
 
-      return { seq, id, old: oldRecord, new: null } as StoreChange<TCollection>;
+      let seq = await takeSeq(planned.length);
+      const operations: AnyBulkWriteOperation<Document>[] = [];
+      const versions = new Map<string, number>();
+
+      for (const { index, old, write } of planned) {
+        const id = idOf(write);
+        const key = simpleHash(id);
+        // Writes of the same batch build on each other
+        const oldRecord =
+          old && versions.has(key) ? { item: old.item, v: versions.get(key)! } : old;
+        const v = seq++;
+
+        if (write.type === 'put') {
+          operations.push({
+            replaceOne: {
+              filter: { _id: id },
+              replacement: this.toDocument(write.item, v),
+              upsert: true,
+            },
+          });
+          results[index] = { seq: v, id, old: oldRecord, new: { item: write.item, v } };
+          versions.set(key, v);
+        } else {
+          // The document leaves with the sequence number of its deletion, so everyone who watches can tell when it happened
+          operations.push(
+            {
+              updateOne: {
+                filter: { _id: id },
+                update: { $set: { [this.versionField]: v, [DELETED]: true } },
+              },
+            },
+            { deleteOne: { filter: { _id: id } } },
+          );
+          results[index] = { seq: v, id, old: oldRecord, new: null };
+          versions.delete(key);
+        }
+      }
+
+      await this.coll.bulkWrite(operations, { session, ordered: true });
+      return results;
     });
 
-    return change === ABORT ? (conflict ? { conflict: true } : null) : change;
+    return result === ABORT ? writes.map(() => ({ conflict: true })) : result;
   }
 
   ///////////////////////////////////////////////////////////////////////////////
@@ -522,7 +670,8 @@ export class MongoStore<
 
   /** Give a document that was changed from outside the next version - unless another server was faster. */
   protected async adopt(id: unknown, observed: unknown): Promise<void> {
-    await this.transaction(async (seq, session, abort) => {
+    await this.transaction(async (session, takeSeq, abort) => {
+      const seq = await takeSeq();
       const result = await this.coll.updateOne(
         {
           _id: id as any,

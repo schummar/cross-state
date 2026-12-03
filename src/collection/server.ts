@@ -23,11 +23,16 @@ import type {
   RejectReason,
 } from '@collection/protocol';
 import { randomId } from '@collection/randomId';
+import { formatIssues, type StandardSchemaIssue } from '@collection/standardSchema';
 import {
   isConflict,
+  isUnchanged,
+  stripUndefined,
   type CollectionStore,
   type StoreChange,
   type StoreRecord,
+  type StoreWrite,
+  type StoreWriteResult,
 } from '@collection/store';
 import type { GetIdType, GetParam, GetParamIntersection } from '@collection/types';
 import type { DisposableCancel } from '@core/commonTypes';
@@ -213,6 +218,8 @@ interface ConnectionState<TCollection extends Collection> {
   /** For the rate limit: The second that is currently counted, and the changes within it */
   mutationWindow: number;
   mutationCount: number;
+  /** Changes that are about to be sent. Changes that happen at the same time - like those of a batch - go out in one message. */
+  outgoing: CollectionDownMessage[];
 }
 
 /** All connections that are subscribed to the same effective query. */
@@ -234,6 +241,16 @@ interface BackplaneMessage<TCollection extends Collection> {
 type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<TCollection> };
 
 const MAX_TRACKED_CLIENTS = 10_000;
+
+/** Thrown when the server writes an item that does not fit the schema of the collection. */
+export class CollectionValidationError extends Error {
+  constructor(
+    public readonly domain: string,
+    public readonly issues: readonly StandardSchemaIssue[],
+  ) {
+    super(`[${domain}] Invalid item: ${formatIssues(issues)}`);
+  }
+}
 
 export class ServerCollection<TCollection extends Collection> {
   readonly nodeId: string = randomId();
@@ -259,6 +276,7 @@ export class ServerCollection<TCollection extends Collection> {
   protected watermarkTimer?: ReturnType<typeof setTimeout>;
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
+  protected flushScheduled = false;
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -319,6 +337,7 @@ export class ServerCollection<TCollection extends Collection> {
       sentSeq: this.log.end,
       mutationWindow: 0,
       mutationCount: 0,
+      outgoing: [],
     };
     this.connections.set(connection, state);
 
@@ -362,22 +381,49 @@ export class ServerCollection<TCollection extends Collection> {
     return disposable(cancel);
   }
 
-  /** Write an item on behalf of the server itself. */
+  /**
+   * Write an item on behalf of the server itself. The item is validated against the schema first - an invalid item is not stored and the call throws.
+   * If the stored item is already like that, nothing is written and nobody is notified: Producers can write everything periodically without comparing first.
+   */
   async put(item: GetParam<TCollection, 'item'>): Promise<StoreRecord<TCollection>> {
-    return this.writeQueue(async () => {
-      const change = await this.options.store.put(item);
+    const [record] = await this.putMany([item]);
+    return record!;
+  }
 
-      if (isConflict(change)) {
+  /**
+   * Write several items at once. Stores with `writeMany` (like MongoStore) write them in one transaction with one block of sequence numbers,
+   * and clients get the changes in one message per connection. Unchanged items are skipped, like with `put`.
+   * All items are validated before anything is written.
+   */
+  async putMany(
+    items: readonly GetParam<TCollection, 'item'>[],
+  ): Promise<StoreRecord<TCollection>[]> {
+    const validated: GetParam<TCollection, 'item'>[] = [];
+
+    for (const item of items) {
+      validated.push(await this.validateItem(item));
+    }
+
+    const results = await this.write(
+      validated.map((item) => ({ type: 'put', item, options: { skipUnchanged: true } })),
+    );
+
+    return results.map((result) => {
+      if (isUnchanged<GetParam<TCollection, 'item'>>(result)) {
+        return result.record;
+      }
+
+      if (!result || isConflict(result)) {
         throw new Error('Unexpected conflict');
       }
 
-      this.publish(change);
-      return change.new as StoreRecord<TCollection>;
+      return result.new as StoreRecord<TCollection>;
     });
   }
 
   /**
    * Change some fields of an item on behalf of the server itself. `undefined` removes a field, nested fields are given in dot notation.
+   * The result is validated against the schema. If nothing changes, nothing is written.
    * @returns null if the item does not exist
    */
   async update<const C>(
@@ -394,9 +440,17 @@ export class ServerCollection<TCollection extends Collection> {
           return null;
         }
 
-        const change = await this.options.store.put(applyChangeOps(old.item, ops), {
-          ifVersion: old.v,
-        });
+        const item = await this.validateItem(applyChangeOps(old.item, ops));
+
+        if (deepEqual(old.item, item)) {
+          return old;
+        }
+
+        const change = await this.options.store.put(item, { ifVersion: old.v });
+
+        if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
+          return change.record;
+        }
 
         if (!isConflict(change)) {
           this.publish(change);
@@ -408,16 +462,64 @@ export class ServerCollection<TCollection extends Collection> {
 
   /** Delete an item on behalf of the server itself. */
   async delete(id: GetIdType<TCollection>): Promise<boolean> {
-    return this.writeQueue(async () => {
-      const change = await this.options.store.delete(id);
+    const [deleted] = await this.deleteMany([id]);
+    return deleted!;
+  }
 
-      if (!change || isConflict(change)) {
-        return false;
+  /** Delete several items at once. See `putMany`. @returns for each id, whether the item existed */
+  async deleteMany(ids: readonly GetIdType<TCollection>[]): Promise<boolean[]> {
+    const results = await this.write(ids.map((id) => ({ type: 'delete', id })));
+    return results.map((result) => !!result && !isConflict(result));
+  }
+
+  /** Executes writes of the server itself - in one go, if the store supports it - and passes the changes on. */
+  protected write(writes: StoreWrite<TCollection>[]): Promise<StoreWriteResult<TCollection>[]> {
+    return this.writeQueue(async () => {
+      if (!this.isReady) {
+        await this.ready;
       }
 
-      this.publish(change);
-      return true;
+      const { store } = this.options;
+      let results: StoreWriteResult<TCollection>[];
+
+      if (store.writeMany && writes.length > 1) {
+        results = await store.writeMany(writes);
+      } else {
+        results = [];
+
+        for (const write of writes) {
+          results.push(
+            await (write.type === 'put'
+              ? store.put(write.item, write.options)
+              : store.delete(write.id, write.options)),
+          );
+        }
+      }
+
+      for (const result of results) {
+        if (result && !isConflict(result) && !isUnchanged(result)) {
+          this.publish(result);
+        }
+      }
+
+      return results;
     });
+  }
+
+  /** @returns the item as the schema outputs it. Throws if it is invalid. */
+  protected async validateItem(
+    item: GetParam<TCollection, 'item'>,
+  ): Promise<GetParam<TCollection, 'item'>> {
+    let result = this.options.collection.schema['~standard'].validate(stripUndefined(item));
+    if (isPromise(result)) {
+      result = await result;
+    }
+
+    if (result.issues) {
+      throw new CollectionValidationError(this.options.collection.domain, result.issues);
+    }
+
+    return stripUndefined(result.value);
   }
 
   /** Tell all clients to revalidate their queries. To be called when the data might have changed without the server knowing. */
@@ -528,8 +630,39 @@ export class ServerCollection<TCollection extends Collection> {
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     messages: CollectionDownMessage[],
   ): void {
-    if (messages.length > 0 && this.connections.has(connection)) {
-      connection.send(this.options.collection.domain, encodeMessages(messages));
+    const state = this.connections.get(connection);
+
+    if (!state || (messages.length === 0 && state.outgoing.length === 0)) {
+      return;
+    }
+
+    // Changes that are waiting go first, so the order is kept
+    const encoded = encodeMessages(messages);
+    const outgoing = this.takeOutgoing(state);
+    connection.send(this.options.collection.domain, outgoing ? outgoing.concat(encoded) : encoded);
+  }
+
+  /** @returns the changes that are waiting to be sent to the connection, followed by the watermark */
+  protected takeOutgoing(state: ConnectionState<TCollection>): CollectionDownMessage[] | undefined {
+    if (state.outgoing.length === 0) {
+      return undefined;
+    }
+
+    const outgoing = state.outgoing;
+    state.outgoing = [];
+    outgoing.push(['seq', state.sentSeq]);
+    return outgoing;
+  }
+
+  protected flushOutgoing(): void {
+    this.flushScheduled = false;
+
+    for (const [connection, state] of this.connections) {
+      const outgoing = this.takeOutgoing(state);
+
+      if (outgoing) {
+        connection.send(this.options.collection.domain, outgoing);
+      }
     }
   }
 
@@ -1146,6 +1279,11 @@ export class ServerCollection<TCollection extends Collection> {
             continue;
           }
 
+          if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
+            ack(change.record.v);
+            return;
+          }
+
           this.publish(change);
           this.whenApplied(change.seq, () => {
             this.send(connection, [['ack', mutationId, change.seq]]);
@@ -1184,6 +1322,11 @@ export class ServerCollection<TCollection extends Collection> {
 
         if (isConflict(change)) {
           reject('conflict');
+          return;
+        }
+
+        if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
+          ack(change.record.v);
           return;
         }
 
@@ -1390,7 +1533,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     // Encoded once, however many connections receive it
     const encode = (message: CollectionDownMessage) =>
-      encodeMessages<CollectionDownMessage>([message, ['seq', change.seq]]);
+      encodeMessages<CollectionDownMessage>([message])[0]!;
 
     if (update.size > 0) {
       const encoded = encode(['update', change.new!.item, change.new!.v]);
@@ -1400,7 +1543,7 @@ export class ServerCollection<TCollection extends Collection> {
       }
     }
 
-    let encodedRemove: CollectionDownMessage[] | undefined;
+    let encodedRemove: CollectionDownMessage | undefined;
 
     for (const connection of remove) {
       // The item might have left one query of the connection, but still be part of another one
@@ -1416,14 +1559,21 @@ export class ServerCollection<TCollection extends Collection> {
 
   protected sendChange(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    encoded: CollectionDownMessage[],
+    encoded: CollectionDownMessage,
     seq: number,
   ): void {
     const state = this.connections.get(connection);
 
-    if (state) {
-      state.sentSeq = seq;
-      connection.send(this.options.collection.domain, encoded);
+    if (!state) {
+      return;
+    }
+
+    state.sentSeq = seq;
+    state.outgoing.push(encoded);
+
+    if (!this.flushScheduled) {
+      this.flushScheduled = true;
+      queueMicrotask(() => this.flushOutgoing());
     }
   }
 

@@ -7,9 +7,13 @@ import {
   type StoreConflict,
   type StoreRecord,
   type StoreState,
+  type StoreUnchanged,
+  type StoreWrite,
   type StoreWriteOptions,
+  type StoreWriteResult,
 } from '@collection/store';
 import type { GetIdType, GetParam } from '@collection/types';
+import { deepEqual } from '@lib/equals';
 import { simpleHash } from '@lib/hash';
 
 export interface InMemoryStoreOptions<TCollection extends Collection> {
@@ -61,13 +65,17 @@ export class InMemoryStore<
   put(
     item: GetParam<TCollection, 'item'>,
     options?: StoreWriteOptions,
-  ): StoreChange<TCollection> | StoreConflict {
+  ): StoreChange<TCollection> | StoreConflict | StoreUnchanged<GetParam<TCollection, 'item'>> {
     const id = item[this.options.collection.id];
     const key = this.key(id);
     const old = this.data.get(key) ?? null;
 
     if (options?.ifVersion !== undefined && (old?.v ?? null) !== options.ifVersion) {
       return { conflict: true };
+    }
+
+    if (options?.skipUnchanged && old && deepEqual(old.item, item)) {
+      return { unchanged: true, record: old };
     }
 
     const record = { item, v: ++this.seq };
@@ -94,5 +102,13 @@ export class InMemoryStore<
     this.data.delete(key);
 
     return { seq: ++this.seq, id, old, new: null };
+  }
+
+  writeMany(writes: readonly StoreWrite<TCollection>[]): StoreWriteResult<TCollection>[] {
+    return writes.map((write) =>
+      write.type === 'put'
+        ? this.put(write.item, write.options)
+        : this.delete(write.id, write.options),
+    );
   }
 }

@@ -15,4 +15,21 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
 
 export type StandardSchemaResult<Output> =
   | { readonly value: Output; readonly issues?: undefined }
-  | { readonly issues: readonly { readonly message: string }[] };
+  | { readonly issues: readonly StandardSchemaIssue[] };
+
+export interface StandardSchemaIssue {
+  readonly message: string;
+  readonly path?: readonly (PropertyKey | { readonly key: PropertyKey })[] | undefined;
+}
+
+/** Describes issues in one line, with the paths they concern: `title: Required, owner.name: Expected string` */
+export function formatIssues(issues: readonly StandardSchemaIssue[]): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path
+        ?.map((segment) => String(typeof segment === 'object' ? segment.key : segment))
+        .join('.');
+      return path ? `${path}: ${issue.message}` : issue.message;
+    })
+    .join(', ');
+}

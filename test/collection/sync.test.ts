@@ -631,7 +631,7 @@ describe('authorization', () => {
 
 describe('many connections', () => {
   test('a query that many connections share is only evaluated once per change', async () => {
-    const { createPeer, server } = setup();
+    const { createPeer, server, store } = setup();
     const peers = Array.from({ length: 50 }, () => createPeer());
 
     for (const [index, peer] of peers.entries()) {
@@ -654,7 +654,8 @@ describe('many connections', () => {
     for (const peer of peers) {
       peer.clear();
     }
-    await server.put(item);
+    // Straight to the store and on to the clients: `server.put` would validate the item, which copies it
+    (server as any).publish(store.put(item));
 
     // 2 distinct queries - not 50 subscriptions. And the item is encoded once for all of them, which reads the field twice.
     // (Checked before the clients receive the item and look at it themselves.)
