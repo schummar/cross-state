@@ -294,21 +294,6 @@ export function matchesFilter<T, const F>(item: T, filter: FilterInput<T, F>): b
   return matchesUntyped(item, filter as object);
 }
 
-/** The direct fields of an item that a filter looks at: `{ 'address.city': 'Berlin', $or: [{ a: 1 }] }` -> address, a */
-export function filterFields(filter: object, fields: Set<string> = new Set()): Set<string> {
-  for (const [key, condition] of Object.entries(filter)) {
-    if (LOGICAL_OPERATORS.has(key)) {
-      for (const part of condition as object[]) {
-        filterFields(part, fields);
-      }
-    } else {
-      fields.add(key.split('.')[0]!);
-    }
-  }
-
-  return fields;
-}
-
 /** Like matchesFilter, for places where the type of the item is not known. */
 export function matchesUntyped(item: unknown, filter: object): boolean {
   for (const [key, condition] of Object.entries(filter)) {

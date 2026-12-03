@@ -299,7 +299,16 @@ describe('updates are forwarded', () => {
     await settle();
 
     expect(peer.receivedOps()).toEqual([
-      ['update', updated, 4],
+      [
+        'patch',
+        '1',
+        [
+          ['subject', 'Updated'],
+          ['body', 'Body 1'],
+        ],
+        4,
+        1,
+      ],
       ['seq', 4],
     ]);
     expect(query.get().items).toContainEqual(updated);
@@ -382,7 +391,7 @@ describe('updates are forwarded', () => {
     await server.put(createEmail(1, { subject: 'Updated' }));
     await settle();
 
-    expect(peer.receivedOps('update')).toHaveLength(1);
+    expect(peer.receivedOps('update', 'patch')).toHaveLength(1);
   });
 
   test('item that does not match the query anymore is removed from client', async () => {

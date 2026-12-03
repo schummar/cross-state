@@ -396,8 +396,15 @@ export class MongoStore<
       const current = new Map<string, StoreRecord<TCollection> | null>();
       const ids = writes.map(idOf);
 
-      for await (const document of this.coll.find({ _id: { $in: ids } }, { session })) {
-        current.set(simpleHash(document._id), this.toRecord(document));
+      if (ids.length === 1) {
+        const document = await this.coll.findOne({ _id: ids[0] }, { session });
+        if (document) {
+          current.set(simpleHash(document._id), this.toRecord(document));
+        }
+      } else {
+        for await (const document of this.coll.find({ _id: { $in: ids } }, { session })) {
+          current.set(simpleHash(document._id), this.toRecord(document));
+        }
       }
 
       // Decide what each write does, as if they were executed one after another
@@ -488,7 +495,14 @@ export class MongoStore<
         }
       }
 
-      await this.coll.bulkWrite(operations, { session, ordered: true });
+      const [single] = operations;
+
+      if (operations.length === 1 && single && 'replaceOne' in single) {
+        const { filter, replacement, upsert } = single.replaceOne;
+        await this.coll.replaceOne(filter, replacement, { session, upsert });
+      } else {
+        await this.coll.bulkWrite(operations, { session, ordered: true });
+      }
       return results;
     });
 

@@ -13,25 +13,15 @@ export interface Change<TItem = unknown> {
   new: ChangeRecord<TItem> | null;
 }
 
-/**
- * What the log keeps of a change: enough to tell a client what the item looks like now.
- * The state before the change is not kept - it is only needed while the change is passed on, and would double the memory the log needs.
- */
-export interface LogEntry<TItem = unknown> {
-  seq: number;
-  id: unknown;
-  new: ChangeRecord<TItem> | null;
-  /** What is kept of the state before the change (see `ChangelogOptions.keepOld`). null if the item did not exist. */
-  old: unknown;
-  /** Estimated size in bytes */
+/** A change as the log keeps it */
+export interface LogEntry<TItem = unknown> extends Change<TItem> {
+  /** Estimated size in bytes - of the states before and after the change */
   size: number;
 }
 
-export interface ChangelogOptions<TItem> {
+export interface ChangelogOptions {
   /** How much memory (estimated) the kept changes may take at most. */
   maxBytes?: number;
-  /** What to keep of the state before a change. By default nothing (undefined). */
-  keepOld?: (old: ChangeRecord<TItem>) => unknown;
 }
 
 /**
@@ -53,7 +43,7 @@ export class Changelog<TItem = unknown> {
   constructor(
     public readonly size: number,
     protected endSeq: number = 0,
-    public readonly options: ChangelogOptions<TItem> = {},
+    public readonly options: ChangelogOptions = {},
   ) {}
 
   get maxBytes(): number {
@@ -118,12 +108,11 @@ export class Changelog<TItem = unknown> {
       return;
     }
 
-    const old = change.old ? this.options.keepOld?.(change.old) : null;
     const size =
       48 +
       estimateSize(change.id) +
       (change.new ? estimateSize(change.new.item) : 0) +
-      (old ? estimateSize(old) : 0);
+      (change.old ? estimateSize(change.old.item) : 0);
 
     if (size > this.maxBytes) {
       // Can't be kept. Neither can anything before it, since the log has to be gapless.
@@ -131,7 +120,7 @@ export class Changelog<TItem = unknown> {
       return;
     }
 
-    this.entries.push({ seq: change.seq, id: change.id, new: change.new, old, size });
+    this.entries.push({ ...change, size });
     this.bytes += size;
 
     while (this.length > this.size || this.bytes > this.maxBytes) {

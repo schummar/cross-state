@@ -135,6 +135,8 @@ describe('bytes per change', () => {
 
     results['bytes per progress tick (history 20..70)'] = Math.round(connection.bytes / 50);
     results['item size at the end'] = JSON.stringify(job).length;
+    // Only the new history line and the progress are sent
+    expect(connection.bytes / 50).toBeLessThan(300);
     server.dispose();
   });
 
@@ -151,6 +153,8 @@ describe('bytes per change', () => {
 
     results['unchanged sweep of 500: bytes sent'] = connection.bytes;
     results['unchanged sweep of 500: new versions'] = store.getState().seq - seqBefore;
+    expect(connection.bytes).toBe(0);
+    expect(store.getState().seq).toBe(seqBefore);
     server.dispose();
   });
 });
@@ -299,7 +303,10 @@ describe('MongoDB', () => {
 
     await settle();
     results['mongo: frames sent for 2 batches of 500'] = connection.frames;
-    expect(connection.messages.filter((message) => message[0] === 'update')).toHaveLength(1000);
+    expect(connection.frames).toBe(2);
+    expect(
+      connection.messages.filter((message) => message[0] === 'update' || message[0] === 'patch'),
+    ).toHaveLength(1000);
 
     server.dispose();
     await store.close();

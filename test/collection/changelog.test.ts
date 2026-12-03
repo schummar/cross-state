@@ -89,19 +89,6 @@ describe('changelog', () => {
     expect(log.add(change(6)).map((x) => x.seq)).toEqual([6]);
   });
 
-  test('does not keep the state before a change, unless asked to keep a part of it', () => {
-    const big = { id: 'a', text: 'x'.repeat(1000) };
-    const plain = new Changelog<typeof big>(10);
-    plain.add({ seq: 1, id: 'a', old: { item: big, v: 0 }, new: { item: big, v: 1 } });
-    expect(plain.since(0)?.[0]?.old).toBeUndefined();
-    expect(plain.byteSize).toBeLessThan(1200);
-
-    const projecting = new Changelog<typeof big>(10, 0, { keepOld: (old) => ({ id: old.item.id }) });
-    projecting.add({ seq: 1, id: 'a', old: { item: big, v: 0 }, new: { item: big, v: 1 } });
-    projecting.add({ seq: 2, id: 'a', old: null, new: { item: big, v: 2 } });
-    expect(projecting.since(0)?.map((x) => x.old)).toEqual([{ id: 'a' }, null]);
-  });
-
   test('drops old changes when it would take more memory than allowed', () => {
     const item = { id: 'a', text: 'x'.repeat(1000) };
     const log = new Changelog<typeof item>(100, 0, { maxBytes: 5000 });
@@ -138,7 +125,12 @@ describe('changelog', () => {
   });
 
   test('estimates sizes close to the length of the JSON', () => {
-    const value = { id: '1', list: [1, 2, 3], nested: { text: 'hello world', flag: true }, none: null };
+    const value = {
+      id: '1',
+      list: [1, 2, 3],
+      nested: { text: 'hello world', flag: true },
+      none: null,
+    };
     const json = JSON.stringify(value).length;
 
     expect(estimateSize(value)).toBeGreaterThan(json * 0.7);

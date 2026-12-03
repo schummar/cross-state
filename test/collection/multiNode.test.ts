@@ -176,11 +176,11 @@ describe('multiple nodes', () => {
     backplane.deliver();
     await settle();
 
-    expect(b.receivedOps('update').map((x: any) => x[1].subject)).toEqual([
-      'First',
-      'Second',
-      'Third',
-    ]);
+    expect(
+      b
+        .receivedOps('update', 'patch')
+        .map((x: any) => (x[0] === 'patch' ? x[2][0][1] : x[1].subject)),
+    ).toEqual(['First', 'Second', 'Third']);
     expect(nodeB.cursor[1]).toBe(6);
   });
 

@@ -27,6 +27,8 @@ export type CollectionUpMessage =
   | [op: 'reconcile', key: string, bucketHashes: string[]]
   /** Third step of the revalidation: Request the current state of specific items. */
   | [op: 'pull', key: string, ids: unknown[]]
+  /** Request the current state of items, e.g. because a `patch` did not fit the local state. Answered with `update` or `remove` per item. */
+  | [op: 'fetch', ids: unknown[]]
   /**
    * `conditional`: Only apply the change if the item still has `baseVersion` - whatever the write policy of the server is.
    * A client has at most one unconfirmed change per item on its way, so `baseVersion` is always a version that the server has assigned.
@@ -58,6 +60,8 @@ export type CollectionDownMessage =
   /** Sent before anything else if the client's position belongs to another epoch (or is unknown): Versions the client knows are worthless. */
   | [op: 'epoch', epoch: string]
   | [op: 'update', item: unknown, v: number]
+  /** Only what has changed: Applies to the item in version `baseV` and results in version `v`. Sent instead of `update` when it is smaller. */
+  | [op: 'patch', id: unknown, ops: ChangeOp[], v: number, baseV: number]
   /** The item was deleted or does not match any of the connection's queries anymore. */
   | [op: 'remove', id: unknown, seq: number]
   /** The server has sent everything it knows for the query. If a digest is present, the client has to compare it with its local state. */

@@ -920,6 +920,48 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         break;
       }
 
+      case 'patch': {
+        const [, id, ops, v, baseV] = message;
+        const key = simpleHash(id);
+        const current = this.base.get(key);
+        const tombstone = this.tombstones.get(key);
+
+        if ((current && current.v >= v) || (tombstone !== undefined && tombstone > v)) {
+          // We know something newer already
+          return;
+        }
+
+        if (!current || current.v !== baseV) {
+          // The change does not fit what we have. Ask for the whole item.
+          if (this.options.connection.isConnected) {
+            this.send([['fetch', [id]]]);
+          }
+          return;
+        }
+
+        let patched: GetParam<TCollection, 'item'>;
+
+        try {
+          patched = applyChangeOps(current.item, ops);
+        } catch {
+          this.send([['fetch', [id]]]);
+          return;
+        }
+
+        let result = collection.schema['~standard'].validate(patched);
+        if (isPromise(result)) {
+          result = await result;
+        }
+
+        if (result.issues) {
+          console.error(`[${collection.domain}] Invalid item received from server:`, result.issues);
+          return;
+        }
+
+        this.applyUpdate(result.value, v);
+        break;
+      }
+
       case 'epoch': {
         const [, epoch] = message;
 

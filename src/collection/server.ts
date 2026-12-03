@@ -1,6 +1,12 @@
 import type { Backplane } from '@collection/backplane';
 import { Changelog, type Change, type LogEntry } from '@collection/changelog';
-import { applyChangeOps, isChangeOps, toChangeOps, type ChangesInput } from '@collection/changes';
+import {
+  applyChangeOps,
+  diffDeep,
+  isChangeOps,
+  toChangeOps,
+  type ChangesInput,
+} from '@collection/changes';
 import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
@@ -12,7 +18,7 @@ import {
   MAX_BUCKETS,
   type DigestEntry,
 } from '@collection/digest';
-import { andFilters, filterFields, matchesUntyped, validateFilter } from '@collection/filter';
+import { andFilters, matchesUntyped, validateFilter } from '@collection/filter';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -77,6 +83,10 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
   watermarkInterval?: number;
   /** Protection against clients that misbehave. */
   limits?: ServerLimits;
+  /** Send only what has changed of an item to clients that have its previous version - when that is smaller than the whole item.
+   * @default true
+   */
+  partialUpdates?: boolean;
   /** How long (ms) to wait for changes that seem to be missing, before clients are told to revalidate.
    * @default 5000
    */
@@ -180,6 +190,9 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
     case 'pull':
       return typeof a === 'string' && Array.isArray(b);
 
+    case 'fetch':
+      return Array.isArray(a);
+
     case 'put':
     case 'delete':
       return (
@@ -242,13 +255,6 @@ interface BackplaneMessage<TCollection extends Collection> {
   change: StoreChange<TCollection>;
 }
 
-/** What the changelog keeps of the state before a change */
-interface OldProjection {
-  fields: Record<string, unknown>;
-  /** How many of the known fields were known at the time */
-  known: number;
-}
-
 type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<TCollection> };
 
 const MAX_TRACKED_CLIENTS = 10_000;
@@ -288,14 +294,12 @@ export class ServerCollection<TCollection extends Collection> {
   protected gapTimer?: ReturnType<typeof setTimeout>;
   protected waiting: { seq: number; callback: () => void }[] = [];
   protected flushScheduled = false;
-  protected knownFields: Map<string, number> = new Map();
 
   constructor(public readonly options: ServerCollectionOptions<TCollection>) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
     const createLog = (seq?: number) =>
       new Changelog<GetParam<TCollection, 'item'>>(options.changelogSize ?? 1000, seq, {
         maxBytes: options.changelogMaxBytes ?? 10_000_000,
-        keepOld: (old) => this.projectOld(old.item),
       });
     this.log = createLog();
 
@@ -622,6 +626,15 @@ export class ServerCollection<TCollection extends Collection> {
         break;
       }
 
+      case 'fetch': {
+        const [, ids] = message;
+
+        if (ids.length <= limits.maxPullIds) {
+          await this.fetch(connection, state, ids as GetIdType<TCollection>[]);
+        }
+        break;
+      }
+
       case 'put':
       case 'update':
       case 'delete': {
@@ -792,15 +805,7 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     // Fast path: The changelog reaches back far enough to tell exactly what has happened.
-    let changes = since !== null && !verify ? this.log.since(since) : null;
-    const needs = this.fieldsNeeded(query);
-
-    if (
-      changes?.some((change) => change.old && needs > (change.old as OldProjection).known)
-    ) {
-      // The log can't tell whether some items matched the query before. Guessing would mean telling the client about items it never had.
-      changes = null;
-    }
+    const changes = since !== null && !verify ? this.log.since(since) : null;
 
     if (changes) {
       const net = new Map<
@@ -812,7 +817,7 @@ export class ServerCollection<TCollection extends Collection> {
         const entry = net.get(id) ?? { matched: false, last: change };
         entry.last = change;
         entry.matched ||=
-          this.oldMatches(change.old as OldProjection | null, query) ||
+          (!!change.old && matchesUntyped(change.old.item, query)) ||
           (!!change.new && matchesUntyped(change.new.item, query));
         net.set(id, entry);
       }
@@ -1029,6 +1034,27 @@ export class ServerCollection<TCollection extends Collection> {
     queryState.synced = true;
   }
 
+  /** The current state of items, as far as the connection may see them */
+  protected async fetch(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    ids: GetIdType<TCollection>[],
+  ): Promise<void> {
+    const messages: CollectionDownMessage[] = [];
+
+    for (const id of ids) {
+      const record = await this.options.store.get(id);
+
+      if (record && this.matchesAny(state, record.item)) {
+        messages.push(['update', record.item, record.v]);
+      } else {
+        messages.push(['remove', id, record ? record.v : this.log.end]);
+      }
+    }
+
+    this.send(connection, messages);
+  }
+
   protected toEntry(record: StoreRecord<TCollection>): KeyedEntry<TCollection> {
     const id = record.item[this.options.collection.id] as GetIdType<TCollection>;
     return { id, key: simpleHash(id), v: record.v, item: record.item };
@@ -1125,7 +1151,6 @@ export class ServerCollection<TCollection extends Collection> {
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     queryState: QueryState<TCollection>,
   ): void {
-    this.registerFields(queryState.query);
     const subscription = this.subscriptions.get(queryState.hash) ?? {
       query: queryState.query,
       connections: new Map(),
@@ -1188,53 +1213,6 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     return false;
-  }
-
-  /**
-   * The changelog does not keep the whole state before a change - that would double its memory. It keeps the fields that filters
-   * have looked at so far: enough to tell for those filters whether the item matched before.
-   */
-  protected projectOld(item: GetParam<TCollection, 'item'>): OldProjection {
-    const fields: Record<string, unknown> = {};
-
-    for (const field of this.knownFields.keys()) {
-      if (field in item) {
-        fields[field] = item[field];
-      }
-    }
-
-    return { fields, known: this.knownFields.size };
-  }
-
-  /** Whether the item matched the query before the change. The projection has to cover the fields of the query (see `fieldsNeeded`). */
-  protected oldMatches(old: OldProjection | null, query: GetParam<TCollection, 'query'>): boolean {
-    return !!old && matchesUntyped(old.fields, query);
-  }
-
-  /** How many of the known fields a projection must cover for the query */
-  protected fieldsNeeded(query: GetParam<TCollection, 'query'>): number {
-    let needs = 0;
-
-    for (const field of filterFields(query)) {
-      const index = this.knownFields.get(field);
-
-      if (index === undefined) {
-        return Infinity;
-      }
-
-      needs = Math.max(needs, index + 1);
-    }
-
-    return needs;
-  }
-
-  /** Fields that filters of this server have looked at. Only grows, so a projection covers the first `known` of them. */
-  protected registerFields(query: GetParam<TCollection, 'query'>): void {
-    for (const field of filterFields(query)) {
-      if (!this.knownFields.has(field)) {
-        this.knownFields.set(field, this.knownFields.size);
-      }
-    }
   }
 
   ///////////////////////////////////////////////////////////////////////////////
@@ -1579,11 +1557,17 @@ export class ServerCollection<TCollection extends Collection> {
 
     const mode = this.options.verify ?? 'version';
 
-    for (const { query, connections, digest } of this.subscriptions.values()) {
+    // Connections that have the item in the version before the change - as far as the server can tell
+    const hadOld = new Set<Connection>();
+    const patches = (this.options.partialUpdates ?? true) && !!change.old && !!change.new;
+
+    for (const [hash, { query, connections, digest }] of this.subscriptions) {
       const matchesNew = !!change.new && matchesUntyped(change.new.item, query);
-      // The old state only matters if the item is not part of the query anymore - or if a fingerprint has to be kept up to date
+      // The old state matters if the item is not part of the query anymore, if a fingerprint has to be kept up to date - or for partial updates
       const matchesOld =
-        (!matchesNew || !!digest) && !!change.old && matchesUntyped(change.old.item, query);
+        (!matchesNew || !!digest || patches) &&
+        !!change.old &&
+        matchesUntyped(change.old.item, query);
 
       if (digest) {
         if (matchesOld) {
@@ -1598,6 +1582,10 @@ export class ServerCollection<TCollection extends Collection> {
       if (matchesNew) {
         for (const connection of connections.keys()) {
           update.add(connection);
+
+          if (matchesOld && this.hasSynced(connection, hash)) {
+            hadOld.add(connection);
+          }
         }
       } else if (matchesOld) {
         for (const connection of connections.keys()) {
@@ -1612,9 +1600,11 @@ export class ServerCollection<TCollection extends Collection> {
 
     if (update.size > 0) {
       const encoded = encode(['update', change.new!.item, change.new!.v]);
+      // Patches only go to connections that are known to have the previous version. Should that be wrong, the client asks for the item.
+      const patch = patches && hadOld.size > 0 ? this.encodePatch(change, encoded) : undefined;
 
       for (const connection of update) {
-        this.sendChange(connection, encoded, change.seq);
+        this.sendChange(connection, patch && hadOld.has(connection) ? patch : encoded, change.seq);
       }
     }
 
@@ -1630,6 +1620,40 @@ export class ServerCollection<TCollection extends Collection> {
 
     // Everyone else learns later that they are still up to date
     this.scheduleWatermark();
+  }
+
+  /** Whether the connection has received everything for a query - so it has every item that matches the query */
+  protected hasSynced(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    hash: string,
+  ): boolean {
+    const state = this.connections.get(connection);
+
+    for (const queryState of state?.queries.values() ?? []) {
+      if (queryState.synced && queryState.hash === hash) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /** @returns the change as `patch` - if that is smaller than the whole item */
+  protected encodePatch(
+    change: Change<GetParam<TCollection, 'item'>>,
+    encodedUpdate: CollectionDownMessage,
+  ): CollectionDownMessage | undefined {
+    const ops = diffDeep(change.old!.item, change.new!.item);
+
+    if (!ops) {
+      return undefined;
+    }
+
+    const [patch] = encodeMessages<CollectionDownMessage>([
+      ['patch', change.id, ops, change.new!.v, change.old!.v],
+    ]);
+
+    return JSON.stringify(patch).length < JSON.stringify(encodedUpdate).length ? patch : undefined;
   }
 
   protected sendChange(

@@ -97,8 +97,18 @@ describe('optimistic updates', () => {
     await settle();
 
     expect(store.get('1')).toEqual({ item: updated, v: 4 });
+    // Only what has changed - the client has the previous version
     expect(peer.receivedOps()).toEqual([
-      ['update', updated, 4],
+      [
+        'patch',
+        '1',
+        [
+          ['subject', 'Updated'],
+          ['body', 'Body 1'],
+        ],
+        4,
+        1,
+      ],
       ['seq', 4],
       ['ack', [peer.client.clientId, 1], 4],
     ]);
