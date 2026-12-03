@@ -1,6 +1,6 @@
 {
   "name": "cross-state",
-  "version": "1.0.0",
+  "version": "2.1.0-collection.0",
   "description": "State management for frontend and backend: stores, caches, persistence and forms, with React bindings",
   "keywords": [
     "cache",
