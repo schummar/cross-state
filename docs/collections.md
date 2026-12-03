@@ -228,7 +228,7 @@ const { items, status, isSyncing, isInitialized, error } = useCollectionQuery(to
 
 - `isInitialized` is true as soon as there are items to show (`status !== 'pending'`).
 - `isSyncing` is true while the query is being synchronized with the server - initially and after each reconnect.
-- `error` is set if the server refused the query.
+- `error` is set if the server refused the query - or if the server has sent an item for it that does not fit the client's schema (for example after a deployment that has only reached one side). Such an item is left out, and `error` names it and its issues until a valid state of it arrives.
 
 `client.get(filter)` resolves as soon as the query is in sync. While offline it resolves with local items, if there are any.
 
@@ -737,6 +737,8 @@ Things to know:
 
   MongoDB then keeps the previous state of each changed document for as long as the change is in the oplog. That costs some write load and storage on the database.
 
+- **The store always talks to the primary**, whatever the read preference of the client is: it reads its own writes and writes in transactions. Fields that are `undefined` are left out instead of being stored as `null`.
+- **If the meta document disappears** (e.g. the database was dropped), the next write fails with an error that says so, and the store starts over with a new epoch: the write after that works, and clients revalidate everything.
 - **Call `store.close()`** on shutdown to stop the change stream.
 
 ## Server options

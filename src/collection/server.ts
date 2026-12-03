@@ -501,20 +501,30 @@ export class ServerCollection<TCollection extends Collection> {
       }
 
       const { store } = this.options;
-      let results: StoreWriteResult<TCollection>[];
+      let results: StoreWriteResult<TCollection>[] = [];
 
-      if (store.writeMany && writes.length > 1) {
-        results = await store.writeMany(writes);
-      } else {
-        results = [];
-
-        for (const write of writes) {
-          results.push(
-            await (write.type === 'put'
-              ? store.put(write.item, write.options)
-              : store.delete(write.id, write.options)),
-          );
+      try {
+        if (store.writeMany && writes.length > 1) {
+          results = await store.writeMany(writes);
+        } else {
+          for (const write of writes) {
+            results.push(
+              await (write.type === 'put'
+                ? store.put(write.item, write.options)
+                : store.delete(write.id, write.options)),
+            );
+          }
         }
+      } catch (error) {
+        // Maybe the store has lost its state, e.g. the database was dropped. Find out, so later changes are passed on.
+        void this.reset();
+        // What has been written so far
+        for (const result of results) {
+          if (result && !isConflict(result) && !isUnchanged(result)) {
+            this.publish(result);
+          }
+        }
+        throw error;
       }
 
       for (const result of results) {
@@ -1462,8 +1472,9 @@ export class ServerCollection<TCollection extends Collection> {
         return;
       }
 
+      // A new epoch starts a new sequence - which may well start below where the old one ended
+      this.log.reset(state.epoch === this.epoch ? Math.max(state.seq, this.log.end) : state.seq);
       this.epoch = state.epoch;
-      this.log.reset(Math.max(state.seq, this.log.end));
 
       for (const subscription of this.subscriptions.values()) {
         subscription.digest = undefined;

@@ -287,6 +287,94 @@ describe('MongoStore', () => {
   });
 });
 
+describe('MongoStore in less friendly surroundings', () => {
+  test('works with a client that prefers secondaries', async () => {
+    const { db } = await setup([]);
+    const uri = process.env.MONGODB_URI ?? (client as any).s.url;
+    const secondary = await MongoClient.connect(uri, {
+      readPreference: 'secondaryPreferred',
+      serverSelectionTimeoutMS: 5000,
+    });
+    cleanup.push(() => secondary.close());
+    const store = new MongoStore({ collection: emailCollection, client: secondary, db });
+    cleanup.push(() => store.close());
+
+    const change = await store.put(createEmail(1));
+    expect(isConflict(change)).toBe(false);
+    // Reads its own writes
+    expect((await store.get('1'))?.item).toEqual(createEmail(1));
+    expect(await store.writeMany([{ type: 'delete', id: '1' }])).toHaveLength(1);
+  });
+
+  test('undefined fields are left out, not stored as null', async () => {
+    const { store, raw } = await setup([]);
+    await store.put({ ...createEmail(1), extra: undefined } as Email);
+
+    expect(Object.keys((await raw.findOne({ _id: '1' }))!)).not.toContain('extra');
+    expect((await store.get('1'))?.item).toEqual(createEmail(1));
+  });
+
+  test('skips writes that change nothing', async () => {
+    const { store } = await setup([]);
+    await store.put(createEmail(1));
+
+    const result = await store.put(createEmail(1), { skipUnchanged: true });
+    expect(result).toEqual({ unchanged: true, record: { item: createEmail(1), v: 1 } });
+    expect(await store.getState()).toMatchObject({ seq: 1 });
+
+    const results = await store.writeMany([
+      { type: 'put', item: createEmail(1), options: { skipUnchanged: true } },
+      { type: 'put', item: createEmail(2), options: { skipUnchanged: true } },
+      { type: 'put', item: createEmail(2, { subject: 'Again' }) },
+      { type: 'delete', id: '3' },
+    ]);
+    expect(results).toEqual([
+      { unchanged: true, record: { item: createEmail(1), v: 1 } },
+      { seq: 2, id: '2', old: null, new: { item: createEmail(2), v: 2 } },
+      {
+        seq: 3,
+        id: '2',
+        old: { item: createEmail(2), v: 2 },
+        new: { item: createEmail(2, { subject: 'Again' }), v: 3 },
+      },
+      null,
+    ]);
+    expect((await store.get('2'))?.v).toBe(3);
+  });
+
+  test('a write after the database was dropped fails clearly, and the next one works with a new epoch', async () => {
+    const { store, db } = await setup([]);
+    await store.put(createEmail(1));
+    const { epoch } = await store.getState();
+
+    await client.db(db).dropDatabase();
+
+    await expect(store.put(createEmail(2))).rejects.toThrow(/meta document/);
+    await store.put(createEmail(2));
+    const state = await store.getState();
+    expect(state.epoch).not.toBe(epoch);
+    expect((await store.get('2'))?.item).toEqual(createEmail(2));
+  });
+});
+
+describe('a dropped database', () => {
+  test('servers and clients recover', async () => {
+    const { createServer, createPeer, db } = await setup();
+    const server = createServer();
+    const peer = createPeer(server);
+    await synced(peer);
+
+    await client.db(db).dropDatabase();
+    await server.put(createEmail(9)).catch(() => server.put(createEmail(9)));
+
+    await vi.waitFor(() => expect(ids(peer.query.get().items)).toEqual(['9']), { timeout: 5000 });
+    await server.put(createEmail(10));
+    await vi.waitFor(() => expect(ids(peer.query.get().items)).toEqual(['9', '10']), {
+      timeout: 5000,
+    });
+  }, 20_000);
+});
+
 describe('filters mean the same in MongoDB and on the client', () => {
   const Doc = z.object({
     id: z.string(),

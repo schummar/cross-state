@@ -36,6 +36,7 @@ import type {
   RejectReason,
 } from '@collection/protocol';
 import { randomId } from '@collection/randomId';
+import { formatIssues, type StandardSchemaIssue } from '@collection/standardSchema';
 import { TabConnection } from '@collection/tabConnection';
 import { TabRelay, type TabRelayHost } from '@collection/tabRelay';
 import type { GetIdType, GetParam } from '@collection/types';
@@ -152,6 +153,7 @@ export interface QueryState<TCollection extends Collection> {
   status: QueryStatus;
   /** Whether the query is currently being (re-)synchronized with the server */
   isSyncing: boolean;
+  /** Why the query failed - or the first item that the server has sent for it, that did not fit the schema and is left out. */
   error?: string;
 }
 
@@ -218,6 +220,8 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
   /** Key of the current subscription on the server. Changes with every (re-)subscription, so late messages can be told apart. */
   wireKey?: string;
   generation = 0;
+  /** Items the server has sent for this query that did not fit the schema: key -> description */
+  invalidItems: Map<string, string> = new Map();
   /** Keys of all items that match the query, maintained by the client. Undefined while the query is not tracked. */
   members?: Set<string>;
   /** Since when the query has no subscribers. Decides when its items are dropped from memory. */
@@ -250,7 +254,7 @@ export class CollQuery<TCollection extends Collection> extends Store<QueryState<
         isInitialized: this.status !== 'pending',
         status: this.status,
         isSyncing: this.isSyncing,
-        error: this.error,
+        error: this.error ?? this.invalidItems.values().next().value,
       };
     });
   }
@@ -921,7 +925,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         }
 
         if (result.issues) {
-          console.error(`[${collection.domain}] Invalid item received from server:`, result.issues);
+          this.rejectItem(item, v, result.issues);
           return;
         }
 
@@ -963,7 +967,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
         }
 
         if (result.issues) {
-          console.error(`[${collection.domain}] Invalid item received from server:`, result.issues);
+          this.rejectItem(patched, v, result.issues);
           return;
         }
 
@@ -1163,6 +1167,28 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
    * The server has started a new sequence, so versions can't be compared with what we know.
    * Items are kept, but they have to be confirmed by the server again.
    */
+  /**
+   * The server has sent an item that does not fit the schema. It is left out - and the queries it would belong to report it as `error`,
+   * so it does not go missing silently.
+   */
+  protected rejectItem(item: unknown, v: number, issues: readonly StandardSchemaIssue[]): void {
+    const { collection } = this.options;
+    const id = (item as Record<string, unknown> | null)?.[collection.id as string];
+    const key = simpleHash(id);
+    const message = `Invalid item ${JSON.stringify(id)}: ${formatIssues(issues)}`;
+    console.error(`[${collection.domain}] ${message}`);
+
+    // An earlier state of the item is outdated now
+    this.applyRemove(key, v);
+
+    for (const collQuery of this.queries.values()) {
+      if (typeof item === 'object' && item !== null && matchesUntyped(item, collQuery.query)) {
+        collQuery.invalidItems.set(key, message);
+        this.touch(collQuery);
+      }
+    }
+  }
+
   protected resetVersions(): void {
     this.tombstones.clear();
 
@@ -1190,6 +1216,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
   protected applyUpdate(item: GetParam<TCollection, 'item'>, v: number): void {
     const key = simpleHash(item[this.options.collection.id]);
+    this.clearInvalid(key);
     const current = this.base.get(key);
     const tombstone = this.tombstones.get(key);
 
@@ -1214,7 +1241,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
    * @param seq The position at which the item was found to be gone. Newer local states are kept.
    * @param tombstone Updates with a lower version are ignored from now on.
    */
+  /** A valid state of the item has arrived - or it is gone */
+  protected clearInvalid(key: string): void {
+    for (const collQuery of this.queries.values()) {
+      if (collQuery.invalidItems.delete(key)) {
+        this.touch(collQuery);
+      }
+    }
+  }
+
   protected applyRemove(key: string, seq: number, tombstone: number = seq): void {
+    this.clearInvalid(key);
     const current = this.base.get(key);
 
     if (current && current.v > seq) {
