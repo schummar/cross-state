@@ -792,21 +792,27 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     // Fast path: The changelog reaches back far enough to tell exactly what has happened.
-    const changes = since !== null && !verify ? this.log.since(since) : null;
+    let changes = since !== null && !verify ? this.log.since(since) : null;
+    const needs = this.fieldsNeeded(query);
+
+    if (
+      changes?.some((change) => change.old && needs > (change.old as OldProjection).known)
+    ) {
+      // The log can't tell whether some items matched the query before. Guessing would mean telling the client about items it never had.
+      changes = null;
+    }
 
     if (changes) {
       const net = new Map<
         string,
         { matched: boolean; last: LogEntry<GetParam<TCollection, 'item'>> }
       >();
-      const needs = this.fieldsNeeded(query);
-
       for (const change of changes) {
         const id = simpleHash(change.id);
         const entry = net.get(id) ?? { matched: false, last: change };
         entry.last = change;
         entry.matched ||=
-          this.oldMatches(change.old as OldProjection | null, query, needs) ||
+          this.oldMatches(change.old as OldProjection | null, query) ||
           (!!change.new && matchesUntyped(change.new.item, query));
         net.set(id, entry);
       }
@@ -1200,17 +1206,9 @@ export class ServerCollection<TCollection extends Collection> {
     return { fields, known: this.knownFields.size };
   }
 
-  /** Whether the item matched the query before the change - true if that can't be told, since the query looks at fields that were not kept. */
-  protected oldMatches(
-    old: OldProjection | null,
-    query: GetParam<TCollection, 'query'>,
-    needs: number,
-  ): boolean {
-    if (!old) {
-      return false;
-    }
-
-    return needs <= old.known ? matchesUntyped(old.fields, query) : true;
+  /** Whether the item matched the query before the change. The projection has to cover the fields of the query (see `fieldsNeeded`). */
+  protected oldMatches(old: OldProjection | null, query: GetParam<TCollection, 'query'>): boolean {
+    return !!old && matchesUntyped(old.fields, query);
   }
 
   /** How many of the known fields a projection must cover for the query */

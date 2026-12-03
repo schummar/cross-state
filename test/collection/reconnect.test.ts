@@ -146,6 +146,26 @@ describe('short gaps are caught up from the changelog', () => {
     expect(peer.client.items).toEqual([]);
   });
 
+  test('if the log does not know whether items matched before, the client is not told about items it never had', async () => {
+    const { createPeer, server } = setup();
+    const peer = createPeer();
+    using _ = peer.client.getQuery({ subject: 'Hello 1' }).subscribe(() => undefined);
+    await settle();
+    peer.link.disconnect();
+    await settle();
+
+    // As if another node, which has never seen a filter on the subject, had recorded the changes
+    (server as any).knownFields.clear();
+    await server.put(createEmail(2, { subject: 'Changed' }));
+    await server.put(createEmail(1, { subject: 'Changed' }));
+    peer.clear();
+    peer.link.connect();
+    await settle();
+
+    expect(peer.receivedOps('remove').map((message) => message[1])).not.toContain('2');
+    expect(peer.client.items).toEqual([]);
+  });
+
   test('an item that moved from one query to another is not lost', async () => {
     const { createPeer, server } = setup();
     const peer = createPeer();
