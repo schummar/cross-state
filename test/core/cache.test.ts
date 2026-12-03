@@ -806,3 +806,62 @@ describe('cache', () => {
     });
   });
 });
+
+describe('cache forced update with a reentrant subscriber', () => {
+  test('returns the value a subscriber set while being notified', async () => {
+    const cache = createCache(async () => 1);
+    const instance = cache();
+    await instance.get();
+
+    let replaced = false;
+    instance.subscribe(
+      () => {
+        if (!replaced) {
+          replaced = true;
+          instance.updateValue(2);
+        }
+      },
+      { runNow: false },
+    );
+
+    const result = instance.get({ update: 'force' });
+    await expect(result).resolves.toBe(2);
+    await expect(instance.get()).resolves.toBe(2);
+  });
+});
+
+describe('cache reentrant validation', () => {
+  test('does not abort a calculation that replaced the one being validated', async () => {
+    const flag = createStore(true);
+    const e = createStore(0);
+    // Deactivating `a` synchronously changes `e`.
+    const a = createStore(1, {
+      effect: () => () => e.set(1),
+    });
+    // `d` stays 10, but stops using `a` when `flag` turns false.
+    const d = createStore<number>(({ use }) => {
+      if (use(flag)) {
+        use(a);
+      }
+      return 10;
+    });
+
+    const signals: AbortSignal[] = [];
+    const cache = createCache(() => ({ use, signal }: CalculationActions<Promise<number>>) => {
+      signals.push(signal);
+      return Promise.resolve(use(e) + use(d));
+    });
+    const instance = cache();
+
+    // Subscribed to `flag` before `d` is, so this reads the cache before anything is invalidated.
+    const results: Promise<number>[] = [];
+    flag.subscribe(() => results.push(instance.get()), { runNow: false });
+    instance.subscribe(() => undefined);
+    await expect(instance.get()).resolves.toBe(10);
+
+    flag.set(false);
+    await expect(results[0]).resolves.toBe(11);
+    expect(signals.at(-1)!.aborted).toBe(false);
+    expect(signals).toHaveLength(2);
+  });
+});

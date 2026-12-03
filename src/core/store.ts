@@ -7,11 +7,20 @@ import type {
   EffectOptions,
   Listener,
   Selector,
+  StoreLike,
   SubscribeOptions,
   Update,
 } from './commonTypes';
 import { autobind } from '@lib/autobind';
-import { calculatedValue, staticValue, type CalculatedValue } from '@lib/calculatedValue';
+import {
+  bumpGlobalVersion,
+  calculatedValue,
+  staticValue,
+  type CalculatedValue,
+  type CalculationHost,
+  isStable,
+  setStable,
+} from '@lib/calculatedValue';
 import { debounce } from '@lib/debounce';
 import disposable from '@lib/disposable';
 import { calcDuration } from '@lib/duration';
@@ -96,6 +105,17 @@ export class Store<T> {
 
   protected notifyId = {};
 
+  /** Subscriptions to the dependencies of calculated values, kept across recalculations. */
+  protected dependencySubscriptions?: Map<StoreLike<any>, Cancel>;
+
+  /** Whether calculated values should watch their dependencies. Follows the store's effects, including `retain`. */
+  protected calculationActive = false;
+
+  protected calculationHost?: CalculationHost;
+
+  /** Calculations that were replaced without being stopped. They are deactivated together with the store. */
+  protected replacedCalculations?: Set<CalculatedValue<T>>;
+
   constructor(
     public readonly getter: T | Calculate<T>,
     public readonly options: StoreOptions<T> = {},
@@ -106,6 +126,7 @@ export class Store<T> {
     },
   ) {
     autobind(Store);
+    setStable(this, options.cacheValue !== false);
 
     if (typeof getter !== 'function') {
       this.calculatedValue = this.defaultValue = staticValue(getter);
@@ -120,19 +141,159 @@ export class Store<T> {
     } else if (options.effect) {
       this.addEffect(options.effect.effect, { retain: options.effect.retain });
     }
+
+    if (typeof getter === 'function') {
+      this.addEffect(() => {
+        this.calculationActive = true;
+        this.calculatedValue?.activate?.();
+
+        return () => {
+          this.calculationActive = false;
+          this.calculatedValue?.deactivate?.();
+          this.unwatchDependencies();
+
+          if (this.replacedCalculations) {
+            for (const calculation of this.replacedCalculations) {
+              calculation.deactivate?.();
+            }
+            this.replacedCalculations.clear();
+          }
+        };
+      });
+    }
   }
 
   get(): T {
-    if (!this.calculatedValue?.check()) {
-      this.calculatedValue?.stop();
+    const current = this.calculatedValue;
+
+    if (current?.check()) {
+      return current.value;
+    }
+
+    return this.getSlow(current);
+  }
+
+  /** The rare path of {@link get}, kept separate so `get` stays small. */
+  protected getSlow(checked: CalculatedValue<T> | undefined): T {
+    // Reading dependencies while checking can synchronously replace the calculation (e.g. an
+    // effect teardown changing another dependency). Then start over with the current one.
+    if (this.calculatedValue !== checked) {
+      return this.get();
+    }
+
+    if (checked) {
+      checked.stop();
       this.calculatedValue = undefined;
     }
 
-    if (!this.calculatedValue) {
-      this.calculatedValue = calculatedValue(this, this.notify);
+    return this.recalculate().value;
+  }
+
+  /**
+   * Run the getter and make the result the current value, without notifying.
+   * The previous calculation should have been stopped, unless it is supposed to keep running (e.g. a
+   * background update in a cache) - then it is deactivated together with the store.
+   */
+  protected recalculate(): CalculatedValue<T> {
+    const previous = this.calculatedValue;
+
+    if (previous?.mayHaveConnection && this.calculationActive) {
+      (this.replacedCalculations ??= new Set()).add(previous);
     }
 
-    return this.calculatedValue.value;
+    this.calculationHost ??= {
+      notify: () => this.notify(),
+      isActive: () => this.calculationActive,
+      watch: (dependency) => this.watchDependency(dependency),
+      prune: (calculation, dependencies) => {
+        const subscriptions = this.dependencySubscriptions;
+
+        if (this.calculatedValue !== calculation || !subscriptions) {
+          return;
+        }
+
+        // Cancelling can synchronously change other dependencies and trigger a nested
+        // recalculation, which adds subscriptions and prunes for itself. So iterate a snapshot
+        // and stop once this calculation is no longer current.
+        for (const [dependency, cancel] of Array.from(subscriptions)) {
+          if (this.calculatedValue !== calculation) {
+            return;
+          }
+
+          if (!dependencies.has(dependency) && subscriptions.get(dependency) === cancel) {
+            subscriptions.delete(dependency);
+            cancel();
+          }
+        }
+      },
+      settled: (calculation) => {
+        // A replaced calculation only needs tearing down if it ended up with a connection.
+        if (!calculation.mayHaveConnection) {
+          this.replacedCalculations?.delete(calculation);
+        }
+      },
+      setStable: (calculation, stable) => {
+        if (this.calculatedValue !== calculation) {
+          return;
+        }
+
+        // Dependents may have validated against this store while it was stable. Make them check.
+        if (!stable && isStable(this)) {
+          bumpGlobalVersion();
+        }
+
+        setStable(this, stable);
+      },
+    };
+
+    const calculation = calculatedValue(this, this.calculationHost);
+    this.calculatedValue = calculation;
+    setStable(this, calculation.isStable);
+    calculation.pruneDependencies?.();
+
+    // Pruning can synchronously trigger a nested recalculation that replaces this one.
+    return this.calculatedValue ?? calculation;
+  }
+
+  protected watchDependency(dependency: StoreLike<any>): void {
+    const subscriptions = (this.dependencySubscriptions ??= new Map());
+
+    if (subscriptions.has(dependency)) {
+      return;
+    }
+
+    const cancel = dependency.subscribe(
+      () => {
+        if (this.calculatedValue?.hasDependency?.(dependency)) {
+          this.invalidate();
+        }
+      },
+      { runNow: false },
+    );
+
+    // Subscribing activates the dependency, whose effects might have led to a nested call
+    // subscribing already. Keep that one instead of overwriting (and leaking) it.
+    if (subscriptions.has(dependency)) {
+      cancel();
+      return;
+    }
+
+    subscriptions.set(dependency, cancel);
+  }
+
+  protected unwatchDependencies(): void {
+    if (!this.dependencySubscriptions) {
+      return;
+    }
+
+    // Take the entries out first: cancelling might synchronously add new subscriptions, which
+    // must stay tracked.
+    const cancels = [...this.dependencySubscriptions.values()];
+    this.dependencySubscriptions.clear();
+
+    for (const cancel of cancels) {
+      cancel();
+    }
   }
 
   set(update: Update<T>): void;
@@ -157,8 +318,16 @@ export class Store<T> {
       return;
     }
 
-    this.calculatedValue?.stop();
+    const previous = this.calculatedValue;
+    previous?.stop();
     this.calculatedValue = staticValue(update);
+
+    if (!previous || !previous.isStable || previous.hasDependency) {
+      // The previous value was calculated: stop watching its dependencies.
+      this.unwatchDependencies();
+      setStable(this, this.options.cacheValue !== false);
+    }
+
     this.notify();
   }
 
@@ -169,6 +338,9 @@ export class Store<T> {
 
     this.calculatedValue?.stop();
     this.calculatedValue = this.defaultValue;
+    if (this.defaultValue) {
+      setStable(this, this.options.cacheValue !== false);
+    }
     this.notify();
   }
 
@@ -505,6 +677,8 @@ export class Store<T> {
   }
 
   protected notify(): void {
+    bumpGlobalVersion();
+
     const n = {};
     this.notifyId = n;
 

@@ -257,3 +257,87 @@ describe('cache with connection', () => {
     ]);
   });
 });
+
+describe('cache with connection, forced update', () => {
+  test('closes connections of replaced calculations when the cache deactivates', async () => {
+    let open = 0;
+
+    const cache = createCache<number>(() => async ({ connect }) => {
+      await connect(({ updateValue, updateIsConnected }) => {
+        open++;
+        updateIsConnected(true);
+        updateValue(open);
+        return () => {
+          open--;
+        };
+      });
+      return 0;
+    });
+
+    const cancel = cache().subscribe(() => undefined);
+    await flushPromises();
+    expect(open).toBe(1);
+
+    void cache().get({ update: 'force', backgroundUpdate: true });
+    await flushPromises();
+    expect(open).toBe(2);
+
+    cancel();
+    vi.advanceTimersByTime(10);
+    await flushPromises();
+    expect(open).toBe(0);
+  });
+});
+
+describe('cache forced update bookkeeping', () => {
+  test('does not keep replaced calculations without a connection', async () => {
+    const cache = createCache(async () => 1);
+    cache().subscribe(() => undefined);
+    await flushPromises();
+
+    for (let index = 0; index < 20; index++) {
+      void cache().get({ update: 'force' });
+    }
+    await flushPromises();
+
+    expect((cache() as any).replacedCalculations?.size ?? 0).toBe(0);
+  });
+});
+
+describe('cache forced update before connect', () => {
+  test('closes a connection opened late by a replaced calculation', async () => {
+    let open = 0;
+    const gates: (() => void)[] = [];
+
+    const cache = createCache<number>(() => async ({ connect }) => {
+      await new Promise<void>((resolve) => gates.push(resolve));
+      await connect(({ updateValue, updateIsConnected }) => {
+        open++;
+        updateIsConnected(true);
+        updateValue(open);
+        return () => {
+          open--;
+        };
+      });
+      return 0;
+    });
+
+    const cancel = cache().subscribe(() => undefined);
+    await flushPromises();
+    expect(gates).toHaveLength(1);
+
+    // Replace the first calculation before it reaches `connect()`.
+    void cache().get({ update: 'force', backgroundUpdate: true });
+    await flushPromises();
+    expect(gates).toHaveLength(2);
+
+    for (const gate of gates) gate();
+    await flushPromises();
+    expect(open).toBe(2);
+
+    cancel();
+    vi.advanceTimersByTime(10);
+    await flushPromises();
+    expect(open).toBe(0);
+  });
+});
