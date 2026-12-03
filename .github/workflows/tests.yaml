@@ -69,3 +69,19 @@ jobs:
 
       - run: vp install --frozen-lockfile
       - run: vp run build
+
+  size:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: voidzero-dev/setup-vp@v1.21.1
+        with:
+          cache: true
+
+      - run: vp install --frozen-lockfile
+      - run: vp run size
