@@ -5,8 +5,17 @@ import {
 } from '@collection/connection';
 
 export interface WebSocketClientConnectionOptions {
-  /** @default The current origin with ws(s) protocol */
+  /** @default The current origin with ws(s) protocol, followed by `path` */
   url?: string | (() => string);
+  /** Path on the current origin. Only used without `url`.
+   * @default '/'
+   */
+  path?: string;
+  /**
+   * Close codes after which the connection does not try again on its own - until `retry()` or `reconnect()` is called.
+   * @default [4401, 4403] (CLOSE_UNAUTHORIZED, CLOSE_FORBIDDEN)
+   */
+  stopOnCodes?: number[];
   /** Delay (ms) before trying to reconnect. Doubles with each failed attempt, up to `maxReconnectDelay`.
    * @default 1000
    */
@@ -17,8 +26,19 @@ export interface WebSocketClientConnectionOptions {
   WebSocket?: typeof WebSocket;
 }
 
+/** Why the connection ended last time */
+export interface WebSocketCloseInfo {
+  code: number;
+  reason: string;
+  /** Whether the connection waits for `retry()` or `reconnect()` instead of trying again by itself */
+  stopped: boolean;
+}
+
 export class WebSocketClientConnection extends ClientConnection implements Disposable {
   ws?: WebSocket;
+  /** How the last connection ended. Undefined while connected and before the first attempt has ended. */
+  lastClose?: WebSocketCloseInfo;
+  protected closeListeners: Set<(info: WebSocketCloseInfo) => void> = new Set();
   protected disposed = false;
   protected attempts = 0;
   protected timer?: ReturnType<typeof setTimeout>;
@@ -33,24 +53,39 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
       return;
     }
 
-    const { url = () => window.location.origin.replace(/^http/, 'ws') } = this.options;
+    const {
+      url = () => window.location.origin.replace(/^http/, 'ws') + (this.options.path ?? ''),
+    } = this.options;
     const WS = this.options.WebSocket ?? WebSocket;
     const ws = (this.ws = new WS(typeof url === 'function' ? url() : url));
 
     ws.addEventListener('open', () => {
       if (this.ws === ws) {
         this.attempts = 0;
+        this.lastClose = undefined;
         this.setConnected(true);
       }
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (event) => {
       if (this.ws !== ws) {
         return;
       }
 
       this.ws = undefined;
+      const { code = 1006, reason = '' } = (event ?? {}) as { code?: number; reason?: string };
+      const stopped = (this.options.stopOnCodes ?? [4401, 4403]).includes(code);
+      this.lastClose = { code, reason, stopped };
       this.setConnected(false);
+
+      for (const listener of Array.from(this.closeListeners)) {
+        listener(this.lastClose);
+      }
+
+      if (stopped) {
+        // Trying again would not help. Whoever can fix it (e.g. by signing in) calls retry().
+        return;
+      }
 
       const delay = Math.min(
         (this.options.reconnectDelay ?? 1000) * 2 ** this.attempts++,
@@ -83,18 +118,31 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
     }
   }
 
-  /** If the connection is waiting to try again, do it now. */
+  /** Called whenever a connection ends - with the close code, e.g. to tell "signed out" from "offline". */
+  onClose(listener: (info: WebSocketCloseInfo) => void): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
+    };
+  }
+
+  /** If the connection is waiting to try again - or has stopped after an auth failure - try now. */
   retry(): void {
-    if (this.timer !== undefined && !this.ws && !this.disposed) {
+    if (!this.ws && !this.disposed) {
       clearTimeout(this.timer);
       this.timer = undefined;
+      this.attempts = 0;
       this.start();
     }
   }
 
   /** Close the current socket. The connection will be re-established automatically. */
   reconnect(): void {
-    this.ws?.close();
+    if (this.ws) {
+      this.ws.close();
+    } else {
+      this.retry();
+    }
   }
 
   close(): void {

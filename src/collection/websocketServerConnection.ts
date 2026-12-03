@@ -7,7 +7,7 @@ import {
 /** The subset of the WebSocket interface that is needed. Compatible with browsers' WebSocket and the `ws` package. */
 export interface WebSocketLike {
   send(data: string): void;
-  close(): void;
+  close(code?: number, reason?: string): void;
   addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
   addEventListener(type: 'close', listener: () => void): void;
 }
@@ -18,6 +18,27 @@ export interface WebSocketServerConnectionOptions {
    */
   maxMessageSize?: number;
 }
+
+/**
+ * Close codes that tell the client not to reconnect on its own: The user is not signed in (anymore) or not allowed to connect.
+ * Browsers don't reveal the HTTP status of a refused upgrade, so refuse a connection by accepting it and closing it with one of these.
+ */
+export const CLOSE_UNAUTHORIZED = 4401;
+export const CLOSE_FORBIDDEN = 4403;
+
+/**
+ * Settings for the `perMessageDeflate` option of `ws`' WebSocketServer that suit collections: Messages are JSON with a lot of repetition,
+ * so they shrink to a fraction. Small messages are sent as they are. Browsers support it out of the box.
+ *
+ * `new WebSocketServer({ server, perMessageDeflate: COLLECTION_DEFLATE })`
+ */
+export const COLLECTION_DEFLATE = {
+  threshold: 1024,
+  zlibDeflateOptions: { level: 6 },
+  // A smaller window than the default (15) costs a little ratio, but much less memory per connection
+  serverMaxWindowBits: 13,
+  concurrencyLimit: 10,
+} as const;
 
 /** Wraps a single, accepted WebSocket. Create one per incoming socket and pass it to `hub.connect`. */
 export class WebSocketServerConnection<TUser = unknown> extends ServerConnection<TUser> {
@@ -69,8 +90,16 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
     }
   }
 
-  close(): void {
-    this.ws.close();
+  /**
+   * End the session. Pass `CLOSE_UNAUTHORIZED` or `CLOSE_FORBIDDEN` when the user has signed out, their session has expired
+   * or they may not connect anymore: The client then stops reconnecting on its own.
+   */
+  close(code?: number, reason?: string): void {
+    try {
+      this.ws.close(code, reason);
+    } catch {
+      this.ws.close();
+    }
     this.notifyClose();
   }
 }

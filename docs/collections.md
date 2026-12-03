@@ -58,6 +58,8 @@ A `ServerCollection` connects a collection with a store. Every incoming socket b
 // server.ts
 import { todos } from './shared/todos';
 import {
+  CLOSE_UNAUTHORIZED,
+  COLLECTION_DEFLATE,
   InMemoryStore,
   ServerCollection,
   ServerCollectionHub,
@@ -73,13 +75,28 @@ const todoServer = new ServerCollection({
 // A hub bundles several collections, so they share one socket per client
 const hub = new ServerCollectionHub({ collections: [todoServer] });
 
-new WebSocketServer({ port: 8080 }).on('connection', (socket, request) => {
-  const user = authenticate(request); // your own logic
-  hub.connect(new WebSocketServerConnection(socket, user));
-});
+new WebSocketServer({ port: 8080, perMessageDeflate: COLLECTION_DEFLATE }).on(
+  'connection',
+  (socket, request) => {
+    const user = authenticate(request); // your own logic
+    const connection = new WebSocketServerConnection(socket, user);
+
+    if (!user) {
+      // Tells the client to stop reconnecting until it calls retry()
+      connection.close(CLOSE_UNAUTHORIZED, 'Not signed in');
+      return;
+    }
+
+    hub.connect(connection);
+  },
+);
 ```
 
 With a single collection you can skip the hub and call `todoServer.connect(connection)` directly.
+
+**Compress.** Messages are JSON with a lot of repetition. `perMessageDeflate` (supported by all browsers) shrinks an initial sync of 500 items from 448 kB to 24 kB in the benchmark (`test/collection/websocket.test.ts`). `COLLECTION_DEFLATE` holds settings that suit collections: messages under 1 kB are sent as they are, and a smaller compression window than the default keeps the memory per connection down. Pass `true` for the defaults of `ws`, or your own settings.
+
+**Refuse with a close code, not an HTTP status.** Browsers don't tell a page why a WebSocket upgrade failed, so a 401 looks just like being offline and the client would retry forever. Accept the socket and close it with `CLOSE_UNAUTHORIZED` (4401) or `CLOSE_FORBIDDEN` (4403) instead. The same works later, for example when the session expires (see [Sessions](#sessions)).
 
 ### Connect a client
 
@@ -93,7 +110,15 @@ const connection = new WebSocketClientConnection({ url: 'ws://localhost:8080' })
 export const todoClient = createClientCollection({ collection: todos, connection });
 ```
 
-The connection reconnects on its own, with an increasing delay (`reconnectDelay`, `maxReconnectDelay`). Without `url` it connects to the current origin. Several client collections can share one connection.
+The connection reconnects on its own, with an increasing delay (`reconnectDelay`, `maxReconnectDelay`). Without `url` it connects to the current origin, plus `path` if given (`{ path: '/sync' }`). Several client collections can share one connection.
+
+If the server closes the connection with one of the codes in `stopOnCodes` (default: 4401 and 4403), the connection does not try again by itself. `connection.lastClose` tells how the last connection ended (`{ code, reason, stopped }`), `connection.onClose(listener)` reports every end. After the user has signed in again, call `connection.retry()`.
+
+```ts
+connection.onClose(({ code }) => {
+  if (code === CLOSE_UNAUTHORIZED) showSignIn();
+});
+```
 
 ### Use it
 
