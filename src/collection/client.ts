@@ -319,6 +319,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   protected disposed = false;
   /** The epoch that the versions of the stored items belong to */
   protected storageEpoch?: string;
+  protected clearChannel?: BroadcastChannel;
 
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
@@ -384,6 +385,22 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       );
 
       const storageKey = options.storageKey ?? `cross-state:collection:${collection.domain}:`;
+
+      // Tells other clients of the same storage - in other tabs - that it is being cleared
+      const Channel = (globalThis as { BroadcastChannel?: typeof BroadcastChannel })
+        .BroadcastChannel;
+      if (Channel) {
+        const channel = (this.clearChannel = new Channel(`cross-state:clear:${storageKey}`));
+        channel.onmessage = (event: MessageEvent) => {
+          if ((event.data as { clear?: string } | null)?.clear !== this.clientId) {
+            void this.clearLocal().catch((error) => {
+              console.error(`[${collection.domain}] Failed to clear the storage:`, error);
+            });
+          }
+        };
+        this.cancels.push(() => channel.close());
+      }
+
       const locks =
         options.locks ?? (globalThis.navigator as { locks?: ClientLocks } | undefined)?.locks;
 
@@ -665,6 +682,63 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   /** Resolves when everything has been written to storage. */
   async flushStorage(): Promise<void> {
     await this.storage?.whenDone();
+  }
+
+  /**
+   * Forget everything this client knows - e.g. when the user signs out: items in memory and in the storage, sync positions and pending changes
+   * (their promises reject). Other clients of the same storage in other tabs do the same, so none of them writes old data back.
+   * Active queries start over with the server, as far as the connection still allows.
+   */
+  async clearStorage(): Promise<void> {
+    this.clearChannel?.postMessage({ clear: this.clientId });
+    await this.clearLocal();
+  }
+
+  protected async clearLocal(): Promise<void> {
+    const error = new Error('The storage has been cleared');
+
+    for (const mutation of this.outbox.splice(0)) {
+      for (const { reject } of mutation.settle) {
+        reject(error);
+      }
+    }
+
+    this.base.clear();
+    this.overlay.clear();
+    this.patched.clear();
+    this.tombstones.clear();
+    this.digestRevision++;
+    this.epoch = undefined;
+    this.storageEpoch = undefined;
+
+    const active: CollQuery<TCollection>[] = [];
+
+    for (const collQuery of this.queries.values()) {
+      collQuery.cursor = null;
+      collQuery.status = 'pending';
+      collQuery.error = undefined;
+      collQuery.invalidItems.clear();
+      collQuery.verified = false;
+      collQuery.needsVerify = false;
+      collQuery.verifyAgain = false;
+      collQuery.members = undefined;
+      collQuery.digest = undefined;
+      collQuery.loaded = true;
+
+      if (collQuery.isActive()) {
+        active.push(collQuery);
+      }
+    }
+
+    // Whoever writes to the storage removes it all. In other tabs, a write that was on its way might land after that - their own clean up removes it.
+    const cleared = this.storage?.clearAll();
+
+    for (const collQuery of active) {
+      this.enable(collQuery);
+      collQuery.invalidate();
+    }
+
+    await cleared;
   }
 
   ///////////////////////////////////////////////////////////////////////////////

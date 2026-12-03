@@ -1,4 +1,5 @@
 import { createEmail, settle, setup } from './fixtures';
+import { combineQueries } from '@collection/combineQueries';
 import { createStore } from '@core/store';
 import { describe, expect, test } from 'vite-plus/test';
 
@@ -53,5 +54,42 @@ describe('calculated stores in general', () => {
 
     expect(starts).toBe(1);
     expect(stops).toBe(0);
+  });
+});
+
+describe('combineQueries', () => {
+  test('all loaded, any error', async () => {
+    const { createPeer } = setup();
+    const peer = createPeer();
+    const combined = combineQueries(
+      peer.client.getQuery({ userId: '1' }),
+      peer.client.getQuery({ userId: '2' }),
+    );
+
+    expect(combined.get()).toMatchObject({ status: 'pending', isInitialized: false });
+
+    using _ = combined.subscribe(() => undefined);
+    await settle();
+
+    const state = combined.get();
+    expect(state).toMatchObject({ status: 'synced', isInitialized: true, isSyncing: false });
+    expect(state.error).toBeUndefined();
+    expect(state.items.map((items) => items.length)).toEqual([2, 1]);
+    // Both are subscribed once
+    expect(peer.sentOps('enable')).toHaveLength(2);
+  });
+
+  test('reports the error of any query', async () => {
+    const { createPeer } = setup({ server: { limits: { maxSubscriptions: 1 } } });
+    const peer = createPeer();
+    const combined = combineQueries(
+      peer.client.getQuery({ userId: '1' }),
+      peer.client.getQuery({ userId: '2' }),
+    );
+
+    using _ = combined.subscribe(() => undefined);
+    await settle();
+    expect(combined.get().error).toBe('Too many subscriptions');
+    expect(combined.get().status).toBe('pending');
   });
 });

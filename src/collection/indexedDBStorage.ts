@@ -40,6 +40,11 @@ export interface IndexedDBStorage extends PersistStorageWithListItems {
   count(prefix: string): Promise<number>;
   /** Close the database connection. It is re-opened when the storage is used again. */
   close(): void;
+  /**
+   * Delete the whole database. Connections of other tabs are closed. Using the storage again creates a new, empty database - so dispose
+   * or clear (`client.clearStorage()`) the clients that use it first, or they write their state back.
+   */
+  destroy(): Promise<void>;
 }
 
 /**
@@ -256,6 +261,26 @@ export function createIndexedDBStorage(options: IndexedDBStorageOptions = {}): I
       const current = connection;
       connection = undefined;
       current?.then((db) => db.close()).catch(() => undefined);
+    },
+
+    async destroy() {
+      const current = connection;
+      connection = undefined;
+      await current?.then((db) => db.close()).catch(() => undefined);
+
+      const factory = options.indexedDB ?? globalThis.indexedDB;
+
+      if (!factory) {
+        return;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const request = factory.deleteDatabase(name);
+        request.onsuccess = () => resolve();
+        request.onerror = () => reject(request.error ?? new Error('Failed to delete IndexedDB'));
+        // Other tabs close their connections on `versionchange`, then the request continues
+        request.onblocked = () => undefined;
+      });
     },
   };
 }

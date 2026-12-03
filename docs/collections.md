@@ -232,6 +232,28 @@ const { items, status, isSyncing, isInitialized, error } = useCollectionQuery(to
 
 `client.get(filter)` resolves as soon as the query is in sync. While offline it resolves with local items, if there are any.
 
+### Several queries at once
+
+`combineQueries` combines the state of several queries - of the same or of different collections - into one store: `status` is `'synced'` once all of them are, `error` is the first error of any of them, `items` holds the items of each query in order.
+
+```tsx
+import { combineQueries } from 'cross-state/collection';
+import { useStore } from 'cross-state/react';
+
+const page = combineQueries(todoClient.getQuery({ done: false }), userClient.getQuery({}));
+
+function Page() {
+  const {
+    status,
+    error,
+    items: [todos, users],
+  } = useStore(page);
+  // ...
+}
+```
+
+Queries can also be used in calculated stores of your own, like any other store: `createStore(({ use }) => f(use(q1), use(q2)))`. They stay subscribed while the store recalculates.
+
 ### A single item
 
 For a detail view, subscribe to one item by its id. It is fetched and kept up to date - whether or not a list has loaded it already. If one has, nothing is transferred again.
@@ -684,6 +706,19 @@ import { useStore } from 'cross-state/react';
 
 const isConnected = useStore(todoClient.isConnected);
 ```
+
+### Signing out
+
+`client.clearStorage()` makes a client forget everything: items in memory and in the storage, sync positions and pending changes (their promises reject). Clients of the same storage in other tabs are told through a `BroadcastChannel` and do the same - so none of them writes the previous user's data back. Queries that are still in use start over with the server.
+
+```ts
+async function signOut() {
+  await Promise.all([todoClient.clearStorage(), userClient.clearStorage()]);
+  connection.close(); // or keep it and connect as the next user
+}
+```
+
+To remove the IndexedDB database itself, `await storage.destroy()` deletes it and closes the connections of other tabs. Using the storage again creates a new, empty database, so dispose or clear the clients that use it first.
 
 ## Staying consistent
 

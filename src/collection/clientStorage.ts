@@ -351,6 +351,25 @@ export class ClientStorage {
     );
   }
 
+  /** Remove everything of this client from the storage: items, pending changes and positions. Writes that have not been executed yet are dropped. */
+  clearAll(): Promise<void> {
+    this.pending.clear();
+    this.getMeta = undefined;
+
+    return this.q(async () => {
+      const keys = await this.listKeys(this.prefix);
+
+      if (this.storage.setItems) {
+        await this.storage.setItems(keys.map((key): StorageEntry => [key, null]));
+        return;
+      }
+
+      for (const key of keys) {
+        await this.storage.removeItem(key);
+      }
+    });
+  }
+
   ///////////////////////////////////////////////////////////////////////////////
   // Writing
   ///////////////////////////////////////////////////////////////////////////////
