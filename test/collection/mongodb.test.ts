@@ -15,7 +15,7 @@ import { DirectConnection } from '@collection/directConnection';
 import { defineFilter, matchesFilter, type Filter } from '@collection/filter';
 import { MongoStore } from '@collection/mongodb';
 import { ServerCollection } from '@collection/server';
-import { isConflict } from '@collection/store';
+import { isConflict, type StoreChange, type StoreConflict } from '@collection/store';
 import { MongoClient } from 'mongodb';
 import seedrandom from 'seedrandom';
 import {
@@ -254,11 +254,12 @@ describe('MongoStore', () => {
     const { store, createStore } = await setup([]);
     const stores = [store, createStore(), createStore()];
 
-    const changes = await Promise.all(
+    // Without `skipUnchanged`, every put is a change (or a conflict)
+    const changes = (await Promise.all(
       Array.from({ length: 30 }, (_, index) =>
         stores[index % 3]!.put(createEmail(index % 10, { subject: `Write ${index}` })),
       ),
-    );
+    )) as (StoreChange<typeof emailCollection> | StoreConflict)[];
 
     const seqs = changes
       .map((change) => (isConflict(change) ? -1 : change.seq))
