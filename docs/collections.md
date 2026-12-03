@@ -94,7 +94,7 @@ new WebSocketServer({ port: 8080, perMessageDeflate: COLLECTION_DEFLATE }).on(
 
 With a single collection you can skip the hub and call `todoServer.connect(connection)` directly.
 
-**Compress.** Messages are JSON with a lot of repetition. `perMessageDeflate` (supported by all browsers) shrinks an initial sync of 500 items from 448 kB to 24 kB in the benchmark (`test/collection/websocket.test.ts`). `COLLECTION_DEFLATE` holds settings that suit collections: messages under 1 kB are sent as they are, and a smaller compression window than the default keeps the memory per connection down. Pass `true` for the defaults of `ws`, or your own settings.
+**Compress.** Messages are JSON with a lot of repetition. `perMessageDeflate` (supported by all browsers) shrinks an initial sync of 500 items from 448 kB to 24 kB in the benchmark (`test/collection/websocket.test.ts`). `COLLECTION_DEFLATE` holds settings that suit collections: messages under 1 kB are sent as they are, and a smaller compression window than the default keeps the memory per connection down. Pass `true` for the defaults of `ws`, or your own settings. Compression runs in the background, so the server sends the initial sync in chunks of about 32 kB and only produces the next one when the socket has taken the last one (`chunkBytes`). Without that, a large initial sync is buffered in full while it is compressed - in the benchmark, six cold loads of 5 MB each raised the server's memory (RSS) from 78 to 104 MiB with compression; with it, they stay at 78 MiB.
 
 **Refuse with a close code, not an HTTP status.** Browsers don't tell a page why a WebSocket upgrade failed, so a 401 looks just like being offline and the client would retry forever. Accept the socket and close it with `CLOSE_UNAUTHORIZED` (4401) or `CLOSE_FORBIDDEN` (4403) instead. The same works later, for example when the session expires (see [Sessions](#sessions)).
 
@@ -829,7 +829,8 @@ new ServerCollection({ collection, store, ...options });
 
 | Option              | Default           | Meaning                                                                                            |
 | ------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
-| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query                                 |
+| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query at most                         |
+| `chunkBytes`        | `32_000`          | ... and how many bytes (estimated); the next chunk waits until the transport has sent the last one |
 | `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                    |
 | `changelogMaxBytes` | `10_000_000`      | how much memory the changelog may take (estimated from the items); older changes are dropped first |
 | `partialUpdates`    | `true`            | send only what has changed of an item to clients that have its previous version, when smaller      |
@@ -974,5 +975,6 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **Single server writes are transactions.** Each `put` - also one that changes nothing - is one transaction of its own. Use `putMany` for bulk writes: one transaction per 1000 items.
 - **Patches only reach clients that are known to have the previous version.** Items that enter a query, and clients whose query is still syncing, get the whole item. Arrays are patched only when entries are appended; any other change to an array sends the whole array.
 - **Compression is up to the transport.** `COLLECTION_DEFLATE` is a recommendation for `ws`; other servers (e.g. behind a proxy that terminates WebSockets) have to enable permessage-deflate themselves.
+- **Backpressure needs a transport that reports when data is sent.** `WebSocketServerConnection` does (with `ws`); other connections can implement `whenWritable()`, otherwise chunks are produced as fast as the store delivers them.
 - **A refused WebSocket upgrade (HTTP 401/403) still looks like being offline** to browsers. Accept the socket and close it with `CLOSE_UNAUTHORIZED` / `CLOSE_FORBIDDEN` instead.
 - **Clearing the storage reaches other tabs through `BroadcastChannel`.** Where it is not available, other tabs only notice on their next start.

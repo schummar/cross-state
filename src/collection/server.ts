@@ -1,5 +1,5 @@
 import type { Backplane } from '@collection/backplane';
-import { Changelog, type Change, type LogEntry } from '@collection/changelog';
+import { Changelog, estimateSize, type Change, type LogEntry } from '@collection/changelog';
 import {
   applyChangeOps,
   diffDeep,
@@ -61,6 +61,11 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
    * @default 1000
    */
   chunkSize?: number;
+  /** Size (estimated, in bytes of JSON) at which a chunk of the initial sync is sent, even if it has fewer than `chunkSize` items.
+   * Small chunks keep the memory down while a large sync is compressed and sent: The next chunk is only prepared when the transport is ready for it.
+   * @default 32_000
+   */
+  chunkBytes?: number;
   /** How many of the latest changes are kept in memory. Clients that reconnect within that range are caught up from the log, without accessing the store.
    * @default 1000
    */
@@ -867,11 +872,16 @@ export class ServerCollection<TCollection extends Collection> {
     const newCursor = this.cursor;
     const since = cursor && cursor[0] === this.epoch ? cursor[1] : null;
 
+    const chunkBytes = this.options.chunkBytes ?? 32_000;
     let buffer: CollectionDownMessage[] = [];
+    let bufferBytes = 0;
     const flush = (minSize = 1) => {
-      if (buffer.length >= minSize) {
+      if (buffer.length >= minSize || bufferBytes >= chunkBytes) {
         this.send(connection, buffer);
         buffer = [];
+        bufferBytes = 0;
+        // Don't produce more than the transport can take
+        return connection.whenWritable?.();
       }
     };
 
@@ -906,7 +916,7 @@ export class ServerCollection<TCollection extends Collection> {
       }
 
       buffer.push(['init', key, newCursor, null]);
-      flush();
+      void flush();
       queryState.synced = true;
       return;
     }
@@ -954,7 +964,15 @@ export class ServerCollection<TCollection extends Collection> {
         }
 
         buffer.push(['update', record.item, record.v]);
-        flush(chunkSize);
+        bufferBytes += estimateSize(record.item);
+        const writable = flush(chunkSize);
+        if (writable) {
+          await writable;
+
+          if (signal.aborted) {
+            return;
+          }
+        }
       }
     } else {
       for (const record of records) {
@@ -968,7 +986,15 @@ export class ServerCollection<TCollection extends Collection> {
         }
 
         buffer.push(['update', record.item, record.v]);
-        flush(chunkSize);
+        bufferBytes += estimateSize(record.item);
+        const writable = flush(chunkSize);
+        if (writable) {
+          await writable;
+
+          if (signal.aborted) {
+            return;
+          }
+        }
       }
     }
 
@@ -1006,7 +1032,7 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     buffer.push(['init', key, newCursor, digest]);
-    flush();
+    void flush();
     queryState.synced = true;
   }
 

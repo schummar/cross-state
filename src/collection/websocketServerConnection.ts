@@ -6,7 +6,8 @@ import {
 
 /** The subset of the WebSocket interface that is needed. Compatible with browsers' WebSocket and the `ws` package. */
 export interface WebSocketLike {
-  send(data: string): void;
+  /** The callback is supported by `ws`: It is called once the data has been handed to the network. */
+  send(data: string, callback?: (error?: Error) => void): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
   addEventListener(type: 'close', listener: () => void): void;
@@ -77,8 +78,10 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
     }
 
     try {
-      this.ws.send(JSON.stringify([domain, messages]));
+      this.inFlight++;
+      this.ws.send(JSON.stringify([domain, messages]), () => this.sent());
     } catch {
+      this.sent();
       // The socket is closing. The client will catch up after it has reconnected.
     }
   }
@@ -87,7 +90,33 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
    * End the session. Pass `CLOSE_UNAUTHORIZED` or `CLOSE_FORBIDDEN` when the user has signed out, their session has expired
    * or they may not connect anymore: The client then stops reconnecting on its own.
    */
+  protected inFlight = 0;
+  protected waiters: (() => void)[] = [];
+
+  protected sent(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+
+    if (this.inFlight <= 1) {
+      for (const resolve of this.waiters.splice(0)) {
+        resolve();
+      }
+    }
+  }
+
+  /** Resolves when at most one message is still on its way. Sockets without send callbacks are always writable. */
+  whenWritable(): Promise<void> | void {
+    if (this.inFlight <= 1 || this.closed || this.ws.send.length < 2) {
+      return;
+    }
+
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
   close(code?: number, reason?: string): void {
+    for (const resolve of this.waiters.splice(0)) {
+      resolve();
+    }
+
     try {
       this.ws.close(code, reason);
     } catch {

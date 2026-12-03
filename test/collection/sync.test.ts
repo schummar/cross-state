@@ -122,13 +122,55 @@ describe('fetching queries', () => {
 
   test('large results are sent in chunks', async () => {
     const initialData = Array.from({ length: 2500 }, (_, index) => createEmail(index));
-    const { createPeer } = setup({ initialData, server: { chunkSize: 1000 } });
+    const { createPeer } = setup({
+      initialData,
+      server: { chunkSize: 1000, chunkBytes: Infinity },
+    });
     const peer = createPeer();
 
     expect(await peer.client.get({})).toHaveLength(2500);
     expect(peer.received.mock.calls.map(([, messages]) => messages.length)).toEqual([
       1000, 1000, 502,
     ]);
+  });
+
+  test('chunks are also limited by size', async () => {
+    const initialData = Array.from({ length: 100 }, (_, index) =>
+      createEmail(index, { body: 'x'.repeat(1000) }),
+    );
+    const { createPeer } = setup({ initialData, server: { chunkBytes: 10_000 } });
+    const peer = createPeer();
+
+    expect(await peer.client.get({})).toHaveLength(100);
+    const sizes = peer.received.mock.calls.map(([, messages]) => messages.length);
+    expect(sizes.length).toBeGreaterThanOrEqual(10);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(12);
+  });
+
+  test('the next chunk waits until the transport can take it', async () => {
+    const initialData = Array.from({ length: 50 }, (_, index) => createEmail(index));
+    let release!: () => void;
+    let waits = 0;
+    const { createPeer, hub } = setup({ initialData, server: { chunkSize: 10 } });
+    const peer = createPeer(undefined, {}, (connection) => {
+      connection.whenWritable = () => {
+        waits++;
+        return new Promise<void>((resolve) => (release = resolve));
+      };
+      hub.connect(connection);
+    });
+    using _ = peer.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    // One chunk is out (the epoch and 9 items), the next waits
+    expect(peer.receivedOps('update')).toHaveLength(9);
+    expect(waits).toBe(1);
+
+    for (let round = 0; round < 5; round++) {
+      release();
+      await settle();
+    }
+    expect(peer.receivedOps('update')).toHaveLength(50);
   });
 
   test('when an item is updated while a query is in progress, the latest state prevails', async () => {

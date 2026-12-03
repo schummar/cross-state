@@ -112,6 +112,12 @@ export abstract class ServerConnection<TUser = unknown> extends Connection<
   protected expiryTimer?: ReturnType<typeof setTimeout>;
 
   /**
+   * Optional backpressure: Resolves when the transport can take more. Large initial syncs wait for it between chunks,
+   * so they are not held in memory all at once while the transport is still busy - e.g. compressing.
+   */
+  whenWritable?(): Promise<void> | void;
+
+  /**
    * Close the connection with `CLOSE_UNAUTHORIZED` at the given time - e.g. when the session it was authenticated with expires.
    * Calling it again moves the time; `null` cancels it.
    */
