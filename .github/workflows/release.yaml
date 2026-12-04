@@ -4,6 +4,7 @@ on:
     branches:
       - master
       - next
+      - claude/collection
 
 permissions:
   id-token: write
@@ -15,6 +16,7 @@ env:
 jobs:
   release:
     name: Release
+    if: github.ref_name == 'master' || github.ref_name == 'next'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -45,3 +47,49 @@ jobs:
           NPM_CONFIG_TAG: ${{ github.ref_name == 'next' && 'next' || 'latest' }}
           PREID: ${{ github.ref_name == 'next' && 'beta' || '' }}
         run: vp exec nx release -y --preid "$PREID"
+
+  # Experimental builds of the collection branch: published as <base>-collection.<n> under the npm
+  # dist-tag `collection`, so `latest` and `next` never move. <base> is package.json's version without
+  # its prerelease part; <n> is one more than the highest <base>-collection.* already on npm.
+  # No git commit, tag or GitHub release is created.
+  experimental:
+    name: Experimental (collection)
+    if: github.ref_name == 'claude/collection'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: experimental-collection
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - uses: voidzero-dev/setup-vp@v1.21.1
+        with:
+          cache: true
+
+      - run: vp install --frozen-lockfile
+      - run: vp run lint
+      - run: vp run test
+      - run: vp run build
+
+      - name: Compute version
+        id: version
+        run: |
+          base=$(node -p "require('./package.json').version.split('-')[0]")
+          prefix="$base-collection."
+          n=$(npm view cross-state versions --json 2>/dev/null | node -e '
+            const prefix = process.argv[1];
+            let input = "";
+            process.stdin.on("data", (d) => (input += d)).on("end", () => {
+              const versions = [].concat(input.trim() ? JSON.parse(input) : []);
+              const ns = versions.filter((v) => v.startsWith(prefix)).map((v) => Number(v.slice(prefix.length))).filter(Number.isInteger);
+              console.log(ns.length ? Math.max(...ns) + 1 : 0);
+            });
+          ' "$prefix")
+          echo "version=$prefix$n" >> "$GITHUB_OUTPUT"
+          echo "Publishing cross-state@$prefix$n (${GITHUB_SHA::7}) under dist-tag collection" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish
+        run: |
+          npm pkg set version=${{ steps.version.outputs.version }}
+          npm publish --tag collection --provenance --access public --ignore-scripts
