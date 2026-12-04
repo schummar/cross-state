@@ -16,7 +16,7 @@ import {
 } from '@collection/clientStorage';
 import { decodeMessages, encodeMessages } from '@collection/codec';
 import type { Collection } from '@collection/collection';
-import { type ClientConnection } from '@collection/connection';
+import { type ClientConnection, type ConnectionState } from '@collection/connection';
 import {
   bucketIndex,
   calcBuckets,
@@ -276,6 +276,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   readonly clientId: string = randomId();
   /** Whether there currently is a connection to the server. A store, so it can be subscribed to. */
   readonly isConnected: Store<boolean>;
+  /** Where the connection to the server stands: `status`, failed attempts, when the next one starts, how the last one ended. A store, so it can be subscribed to. */
+  readonly connectionState: Store<ConnectionState>;
   /** Whether this client is the one that writes to the storage. Always true without a storage or without `locks`. */
   readonly isPersisting: Store<boolean> = new Store<boolean>(true);
   /** Whether there are changes that the server has not confirmed yet. A store, so it can be subscribed to. */
@@ -324,6 +326,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
   constructor(public readonly options: ClientCollectionOptions<TCollection>) {
     const { collection, connection } = options;
     this.isConnected = new Store(connection.isUpstreamConnected);
+    this.connectionState = new Store(connection.connectionState);
 
     if (connection instanceof TabConnection) {
       this.tabs = connection;
@@ -347,6 +350,9 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.cancels.push(
       connection.onUpstreamStatus((isConnected) => {
         this.isConnected.set(isConnected);
+      }),
+      connection.onConnectionState((state) => {
+        this.connectionState.set(state);
       }),
       connection.onMessage(collection.domain, (message) => {
         this.receive(decodeMessages([message])[0]!);

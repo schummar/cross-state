@@ -120,6 +120,45 @@ connection.onClose(({ code }) => {
 });
 ```
 
+#### Connection state
+
+`client.connectionState` is a store with the details of the connection to the server, e.g. to show "Connecting...", "Reconnecting in 8 s" or "Signed out":
+
+```ts
+interface ConnectionState {
+  status: 'connecting' | 'connected' | 'reconnecting' | 'stopped' | 'closed';
+  attempt: number; // failed attempts since the connection was last established
+  nextRetryAt?: number; // when the next attempt starts (ms since epoch), while waiting for it
+  lastClose?: { code: number; reason: string; stopped: boolean }; // how the last connection or attempt ended
+}
+```
+
+- `connecting`: not connected yet - trying, or waiting for the next try (`nextRetryAt`).
+- `connected`: same as `isConnected`.
+- `reconnecting`: the connection was lost and is being re-established - trying, or waiting for the next try.
+- `stopped`: the server closed the connection with one of the `stopOnCodes`. Nothing happens until `connection.retry()`.
+- `closed`: `connection.close()` was called.
+
+```tsx
+import { useStore } from 'cross-state/react';
+
+function ConnectionBanner() {
+  const { status, nextRetryAt, lastClose } = useStore(todoClient.connectionState);
+
+  if (status === 'stopped' && lastClose?.code === CLOSE_UNAUTHORIZED) return <SignInPrompt />;
+  if (status === 'reconnecting')
+    return (
+      <Banner>
+        Offline. {nextRetryAt ? <RetryCountdown at={nextRetryAt} /> : 'Reconnecting...'}
+      </Banner>
+    );
+  if (status === 'connecting') return <Banner>Connecting...</Banner>;
+  return null;
+}
+```
+
+The same is available on the connection itself: `connection.connectionState` and `connection.onConnectionState(listener)`. A socket that is accepted and then closed by the server - as in the auth example above - is briefly `connected`. Browsers don't reveal why a WebSocket failed beyond the close code, so `lastClose.code` is all there is to tell errors apart (1006 for a connection that could not be established or broke off).
+
 ### Use it
 
 ```tsx
@@ -742,7 +781,7 @@ const todoClient = createClientCollection({ collection: todos, connection, stora
 - The other tabs ask the tab in charge instead of the server. It answers from what it has in memory, keeps the queries of all tabs in sync with the server and passes their changes on. Everything else works as usual in every tab: live queries, optimistic writes, `onReject`.
 - When the tab in charge is closed, another one takes over, connects and continues with what it has - plus what is in the storage. For the remaining tabs that looks like a short reconnect.
 - Browsers slow down tabs in the background and may freeze them. Passing things on is not affected by the slowdown; for the rest, visible tabs remind the tab in charge regularly. If it does not answer anymore, a visible tab takes over (`timeout`, default 10 seconds).
-- `client.isConnected` tells in every tab whether the server can be reached. `connection.isLeader` and `client.isPersisting` tell whether a tab is the one in charge.
+- `client.isConnected` and `client.connectionState` tell in every tab whether - and how - the server can be reached: they describe the connection of the tab in charge. `connection.isLeader` and `client.isPersisting` tell whether a tab is the one in charge.
 - Tabs with the same `name` share a connection (default: all of an origin). Use different names for different servers or users.
 
 Good to know:
@@ -769,6 +808,8 @@ import { useStore } from 'cross-state/react';
 
 const isConnected = useStore(todoClient.isConnected);
 ```
+
+For more detail - connecting, reconnecting, signed out - use `client.connectionState`, see [Connection state](#connection-state).
 
 ### Signing out
 
