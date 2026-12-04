@@ -40,6 +40,45 @@ export abstract class Connection<TIn, TOut> {
   abstract send(domain: string, messages: TOut[]): void;
 }
 
+/** How a connection to the server ended last time */
+export interface ConnectionCloseInfo {
+  code: number;
+  reason: string;
+  /** Whether the connection waits for `retry()` or `reconnect()` instead of trying again by itself */
+  stopped: boolean;
+}
+
+/**
+ * Where the connection to the server stands:
+ * - `connecting`: Has not been connected yet and is trying to - or waiting to try again (`nextRetryAt`).
+ * - `connected`: Connected.
+ * - `reconnecting`: Was connected, lost the connection and is trying to get it back - or waiting to try again (`nextRetryAt`).
+ * - `stopped`: Does not try again by itself, e.g. after the server refused the user (see `lastClose`), until `retry()` or `reconnect()` is called.
+ * - `closed`: The connection has been closed for good.
+ */
+export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'stopped' | 'closed';
+
+export interface ConnectionState {
+  status: ConnectionStatus;
+  /** Failed attempts since the connection was last established. 0 while connected. */
+  attempt: number;
+  /** When the next attempt starts (ms since epoch), while waiting for it */
+  nextRetryAt?: number;
+  /** How the last connection - or attempt - ended. Undefined while connected and before the first one has ended. */
+  lastClose?: ConnectionCloseInfo;
+}
+
+function sameState(a: ConnectionState, b: ConnectionState): boolean {
+  return (
+    a.status === b.status &&
+    a.attempt === b.attempt &&
+    a.nextRetryAt === b.nextRetryAt &&
+    a.lastClose?.code === b.lastClose?.code &&
+    a.lastClose?.reason === b.lastClose?.reason &&
+    a.lastClose?.stopped === b.lastClose?.stopped
+  );
+}
+
 /** Client side of a connection. Can go offline and online any number of times. */
 export abstract class ClientConnection extends Connection<
   CollectionDownMessage,
@@ -47,6 +86,8 @@ export abstract class ClientConnection extends Connection<
 > {
   protected connected = false;
   protected statusListeners: Set<(isConnected: boolean) => void> = new Set();
+  protected state: ConnectionState = { status: 'connecting', attempt: 0 };
+  protected stateListeners: Set<(state: ConnectionState) => void> = new Set();
 
   get isConnected(): boolean {
     return this.connected;
@@ -70,15 +111,66 @@ export abstract class ClientConnection extends Connection<
     return this.onStatus(listener);
   }
 
-  protected setConnected(connected: boolean): void {
-    if (this.connected === connected) {
+  /** Where the connection to the server stands - in more detail than `isUpstreamConnected`. Through another tab, it is that tab's connection. */
+  get connectionState(): ConnectionState {
+    return this.state;
+  }
+
+  /** Called whenever `connectionState` changes. */
+  onConnectionState(listener: (state: ConnectionState) => void): DisposableCancel {
+    this.stateListeners.add(listener);
+
+    return disposable(() => {
+      this.stateListeners.delete(listener);
+    });
+  }
+
+  /**
+   * Set the connection status. Without `state`, `connectionState` follows in a simple way: `connected` - or `connecting`/`reconnecting`.
+   * Connections that know more pass it.
+   */
+  protected setConnected(connected: boolean, state?: ConnectionState): void {
+    const changed = this.connected !== connected;
+    this.connected = connected;
+
+    if (state) {
+      this.setConnectionState(state);
+    } else if (changed) {
+      this.setConnectionState(this.followState(connected));
+    }
+
+    if (!changed) {
       return;
     }
 
-    this.connected = connected;
-
     for (const listener of Array.from(this.statusListeners)) {
       listener(connected);
+    }
+  }
+
+  /** The state that follows from a change of `isConnected`, if the connection does not say more. Undefined keeps the state as it is. */
+  protected followState(connected: boolean): ConnectionState | undefined {
+    if (connected) {
+      return { status: 'connected', attempt: 0 };
+    }
+
+    const { status, attempt, lastClose } = this.state;
+    return {
+      status: status === 'connected' || status === 'reconnecting' ? 'reconnecting' : status,
+      attempt,
+      lastClose,
+    };
+  }
+
+  protected setConnectionState(state: ConnectionState | undefined): void {
+    if (!state || sameState(this.state, state)) {
+      return;
+    }
+
+    this.state = state;
+
+    for (const listener of Array.from(this.stateListeners)) {
+      listener(state);
     }
   }
 }

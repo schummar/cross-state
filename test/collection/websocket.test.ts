@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { createClientCollection } from '@collection/client';
 import { createCollection } from '@collection/collection';
-import { CLOSE_UNAUTHORIZED } from '@collection/connection';
+import { CLOSE_UNAUTHORIZED, type ConnectionState } from '@collection/connection';
 import { InMemoryStore } from '@collection/inMemoryStore';
 import { ServerCollection } from '@collection/server';
 import { WebSocketClientConnection } from '@collection/websocketClientConnection';
@@ -10,7 +10,7 @@ import {
   WebSocketServerConnection,
 } from '@collection/websocketServerConnection';
 import type { AddressInfo } from 'node:net';
-import { afterAll, afterEach, describe, expect, test } from 'vite-plus/test';
+import { afterAll, afterEach, describe, expect, test, vi } from 'vite-plus/test';
 import { WebSocket, WebSocketServer, type PerMessageDeflateOptions } from 'ws';
 import { z } from 'zod';
 
@@ -213,5 +213,83 @@ describe('url', () => {
 
     const { client } = connectClient({ path: '/sync' });
     expect(await client.get({})).toHaveLength(500);
+  });
+});
+
+describe('connection state', () => {
+  test('tells connecting, connected, reconnecting, stopped and closed apart', async () => {
+    let refuse = false;
+    const { port } = await startServer({
+      onConnection(connection) {
+        if (refuse) {
+          connection.close(CLOSE_UNAUTHORIZED, 'Not signed in');
+        }
+      },
+    });
+
+    // Nothing listens there yet
+    const unused = new WebSocketServer({ port: 0 });
+    await new Promise((resolve) => unused.once('listening', resolve));
+    const deadPort = (unused.address() as AddressInfo).port;
+    await new Promise((resolve) => unused.close(resolve));
+    let target = deadPort;
+
+    const { connection, client } = connectClient({
+      url: () => `ws://localhost:${target}`,
+      reconnectDelay: 200,
+    });
+    const states: ConnectionState[] = [client.connectionState.get()];
+    client.connectionState.subscribe((state) => states.push(state), { runNow: false });
+
+    expect(connection.connectionState).toMatchObject({ status: 'connecting', attempt: 0 });
+
+    // The first attempt fails before there ever was a connection: still connecting, waiting for the next try
+    await vi.waitFor(() => expect(connection.connectionState.nextRetryAt).toBeDefined());
+    const waiting = connection.connectionState;
+    expect(waiting).toMatchObject({ status: 'connecting', attempt: 1 });
+    expect(waiting.lastClose).toMatchObject({ stopped: false });
+    expect(waiting.nextRetryAt).toBeGreaterThan(Date.now() - 50);
+    expect(waiting.nextRetryAt).toBeLessThanOrEqual(Date.now() + 200);
+
+    target = port;
+    await vi.waitFor(() => expect(connection.connectionState.status).toBe('connected'));
+    expect(connection.connectionState).toEqual({ status: 'connected', attempt: 0 });
+    expect(client.connectionState.get()).toEqual(connection.connectionState);
+    expect(client.isConnected.get()).toBe(true);
+
+    // Lost after it was connected: reconnecting - until the server refuses the user
+    refuse = true;
+    connection.reconnect();
+    await vi.waitFor(() => expect(connection.connectionState.status).toBe('stopped'));
+    expect(connection.connectionState.lastClose).toEqual({
+      code: CLOSE_UNAUTHORIZED,
+      reason: 'Not signed in',
+      stopped: true,
+    });
+    expect(connection.connectionState.nextRetryAt).toBeUndefined();
+    expect(client.isConnected.get()).toBe(false);
+
+    refuse = false;
+    connection.retry();
+    expect(connection.connectionState.status).toBe('reconnecting');
+    await vi.waitFor(() => expect(connection.connectionState.status).toBe('connected'));
+
+    connection.close();
+    expect(connection.connectionState.status).toBe('closed');
+
+    const statuses = states
+      .map((state) => state.status)
+      .filter((status, index, all) => status !== all[index - 1]);
+    expect(statuses).toEqual([
+      'connecting',
+      'connected',
+      'reconnecting',
+      // The server accepts the socket, then closes it
+      'connected',
+      'stopped',
+      'reconnecting',
+      'connected',
+      'closed',
+    ]);
   });
 });

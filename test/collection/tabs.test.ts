@@ -487,6 +487,34 @@ describe('tabs sharing one connection', () => {
     expect(b.client.isConnected.get()).toBe(true);
   });
 
+  test('all tabs see the state of the connection to the server', async () => {
+    const context = track(setupTabs());
+    const a = context.createTab();
+    const b = context.createTab();
+    await synced(a, b);
+
+    for (const tab of [a, b]) {
+      expect(tab.client.connectionState.get().status).toBe('connected');
+    }
+
+    a.link!.disconnect();
+    await vi.waitFor(() => expect(b.client.connectionState.get().status).toBe('reconnecting'));
+    expect(a.client.connectionState.get().status).toBe('reconnecting');
+    // b's own link to the tab in charge is fine, only the server is gone
+    expect(b.connection.isConnected).toBe(true);
+
+    a.link!.connect();
+    await vi.waitFor(() => expect(b.client.connectionState.get().status).toBe('connected'));
+
+    // A new tab in charge connects anew: its state is what the others see
+    a.close();
+    await vi.waitFor(() => expect(b.connection.isLeader).toBe(true));
+    await vi.waitFor(() => expect(b.client.connectionState.get().status).toBe('connected'));
+
+    b.close();
+    expect(b.connection.connectionState.status).toBe('closed');
+  });
+
   test('when a tab is closed, the tab in charge stops caring for its queries', async () => {
     const context = track(setupTabs());
     const a = context.createTab({ memoryRetention: 0 });
