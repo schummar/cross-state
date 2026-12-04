@@ -1,5 +1,6 @@
 import {
   ClientConnection,
+  type ConnectionState,
   type CollectionDownMessage,
   type CollectionUpMessage,
 } from '@collection/connection';
@@ -62,7 +63,7 @@ export interface TabRelayHandler {
 
 type TabMessage =
   | { type: 'who'; from: string }
-  | { type: 'leader'; from: string; upstream: boolean }
+  | { type: 'leader'; from: string; upstream: boolean; state?: ConnectionState }
   | { type: 'hello' | 'ping' | 'bye'; from: string; to: string }
   | { type: 'pong' | 'reset'; from: string; to: string }
   | { type: 'up'; from: string; to: string; domain: string; messages: CollectionUpMessage[] }
@@ -213,6 +214,7 @@ export class TabConnection extends ClientConnection implements Disposable {
 
     this.stopLeading();
     this.setConnected(false);
+    this.setConnectionState({ ...this.lostState(), status: 'closed', nextRetryAt: undefined });
     this.releaseLock?.();
     this.channel?.close();
     this.channel = undefined;
@@ -297,10 +299,19 @@ export class TabConnection extends ClientConnection implements Disposable {
         this.setConnected(isConnected);
         this.announce();
       }),
+      upstream.onConnectionState((state) => {
+        if (this.upstream !== upstream) {
+          return;
+        }
+
+        this.setConnectionState(state);
+        this.announce();
+      }),
     );
 
     this.setUpstreamConnected(upstream.isConnected);
     this.setConnected(upstream.isConnected);
+    this.setConnectionState(upstream.connectionState);
     this.announce();
   }
 
@@ -328,6 +339,7 @@ export class TabConnection extends ClientConnection implements Disposable {
 
     this.setConnected(false);
     this.setUpstreamConnected(false);
+    this.setConnectionState(this.lostState());
 
     for (const listener of Array.from(this.roleListeners)) {
       listener(false);
@@ -361,7 +373,35 @@ export class TabConnection extends ClientConnection implements Disposable {
   }
 
   protected announce(): void {
-    this.post({ type: 'leader', from: this.id, upstream: this.upstreamConnected });
+    this.post({
+      type: 'leader',
+      from: this.id,
+      upstream: this.upstreamConnected,
+      state: this.state,
+    });
+  }
+
+  /** `connectionState` describes the connection to the server, held by whichever tab is in charge. It does not follow this tab's link to that tab. */
+  protected override followState(): undefined {
+    return undefined;
+  }
+
+  /** The state after losing the connection to the server, or the tab that holds it - until there is news */
+  protected lostState(): ConnectionState {
+    const { status, attempt, lastClose } = this.state;
+    return {
+      status: status === 'connected' ? 'reconnecting' : status,
+      attempt,
+      lastClose,
+    };
+  }
+
+  /** What the tab in charge says about its connection to the server. Tabs of older versions only tell whether it is connected. */
+  protected followLeaderState(upstream: boolean, state: ConnectionState | undefined): void {
+    this.setUpstreamConnected(upstream);
+    this.setConnectionState(
+      state ?? (upstream ? { status: 'connected', attempt: 0 } : this.lostState()),
+    );
   }
 
   ///////////////////////////////////////////////////////////////////////////////
@@ -403,10 +443,10 @@ export class TabConnection extends ClientConnection implements Disposable {
         this.setConnected(false);
         this.leader = message.from;
         this.post({ type: 'hello', from: this.id, to: message.from });
-        this.setUpstreamConnected(message.upstream);
+        this.followLeaderState(message.upstream, message.state);
         this.setConnected(true);
       } else {
-        this.setUpstreamConnected(message.upstream);
+        this.followLeaderState(message.upstream, message.state);
       }
       return;
     }

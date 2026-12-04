@@ -1,5 +1,7 @@
 import {
   ClientConnection,
+  type ConnectionCloseInfo,
+  type ConnectionState,
   type CollectionDownMessage,
   type CollectionUpMessage,
 } from '@collection/connection';
@@ -27,12 +29,7 @@ export interface WebSocketClientConnectionOptions {
 }
 
 /** Why the connection ended last time */
-export interface WebSocketCloseInfo {
-  code: number;
-  reason: string;
-  /** Whether the connection waits for `retry()` or `reconnect()` instead of trying again by itself */
-  stopped: boolean;
-}
+export type WebSocketCloseInfo = ConnectionCloseInfo;
 
 export class WebSocketClientConnection extends ClientConnection implements Disposable {
   ws?: WebSocket;
@@ -42,6 +39,7 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
   protected disposed = false;
   protected attempts = 0;
   protected timer?: ReturnType<typeof setTimeout>;
+  protected wasConnected = false;
 
   constructor(public readonly options: WebSocketClientConnectionOptions = {}) {
     super();
@@ -58,12 +56,14 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
     } = this.options;
     const WS = this.options.WebSocket ?? WebSocket;
     const ws = (this.ws = new WS(typeof url === 'function' ? url() : url));
+    this.setConnectionState(this.waitingState());
 
     ws.addEventListener('open', () => {
       if (this.ws === ws) {
         this.attempts = 0;
         this.lastClose = undefined;
-        this.setConnected(true);
+        this.wasConnected = true;
+        this.setConnected(true, { status: 'connected', attempt: 0 });
       }
     });
 
@@ -75,27 +75,31 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
       this.ws = undefined;
       const { code = 1006, reason = '' } = (event ?? {}) as { code?: number; reason?: string };
       const stopped = (this.options.stopOnCodes ?? [4401, 4403]).includes(code);
-      this.lastClose = { code, reason, stopped };
-      this.setConnected(false);
-
-      for (const listener of Array.from(this.closeListeners)) {
-        listener(this.lastClose);
-      }
+      const lastClose = (this.lastClose = { code, reason, stopped });
 
       if (stopped) {
         // Trying again would not help. Whoever can fix it (e.g. by signing in) calls retry().
-        return;
+        this.setConnected(false, { status: 'stopped', attempt: ++this.attempts, lastClose });
+      } else {
+        const delay = Math.min(
+          (this.options.reconnectDelay ?? 1000) * 2 ** this.attempts++,
+          this.options.maxReconnectDelay ?? 30_000,
+        );
+        this.setConnected(false, this.waitingState(Date.now() + delay));
+
+        if (!this.ws && !this.disposed) {
+          // Unless a listener has called retry() already
+          this.timer = setTimeout(() => this.start(), delay);
+        }
       }
 
-      const delay = Math.min(
-        (this.options.reconnectDelay ?? 1000) * 2 ** this.attempts++,
-        this.options.maxReconnectDelay ?? 30_000,
-      );
-      this.timer = setTimeout(() => this.start(), delay);
+      for (const listener of Array.from(this.closeListeners)) {
+        listener(lastClose);
+      }
     });
 
     ws.addEventListener('error', () => {
-      // 'close' follows and triggers the reconnect
+      // 'close' follows - with the code, which is all a browser tells about the error - and triggers the reconnect
     });
 
     ws.addEventListener('message', (event) => {
@@ -110,6 +114,16 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
 
       this.receive(domain, messages);
     });
+  }
+
+  /** Trying to connect - or waiting to try again until `nextRetryAt` */
+  protected waitingState(nextRetryAt?: number): ConnectionState {
+    return {
+      status: this.wasConnected ? 'reconnecting' : 'connecting',
+      attempt: this.attempts,
+      nextRetryAt,
+      lastClose: this.lastClose,
+    };
   }
 
   send(domain: string, messages: CollectionUpMessage[]): void {
@@ -152,7 +166,11 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
     const { ws } = this;
     this.ws = undefined;
     ws?.close();
-    this.setConnected(false);
+    this.setConnected(false, {
+      status: 'closed',
+      attempt: this.attempts,
+      lastClose: this.lastClose,
+    });
   }
 
   [Symbol.dispose](): void {
