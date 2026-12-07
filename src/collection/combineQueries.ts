@@ -32,7 +32,7 @@ export interface CombinedQueryState<T extends CollQuery<any>[]> {
 export function combineQueries<const T extends CollQuery<any>[]>(
   ...queries: T
 ): Store<CombinedQueryState<T>> {
-  return createStore(({ use }) => {
+  return createStore<CombinedQueryState<T>>(({ use }) => {
     const states = queries.map((query) => use(query) as QueryState<any>);
 
     const status: QueryStatus = states.some((state) => state.status === 'pending')

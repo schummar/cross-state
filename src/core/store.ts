@@ -510,7 +510,12 @@ export class Store<T> {
   }
 }
 
-function create<T>(calculate: Calculate<T>, options?: StoreOptions<T>): Store<T>;
+// `helpers` gets its own type parameter: typed as CalculationActions<T> directly, TypeScript would have to fix T
+// (to unknown) before it can type the callback's parameter, instead of inferring T from the return value.
+function create<T, Helpers extends CalculationActions<T> = CalculationActions<T>>(
+  calculate: (helpers: Helpers) => T,
+  options?: StoreOptions<T>,
+): Store<T>;
 function create<T, Methods extends StoreMethods = {}>(
   initialState: T,
   options?: StoreOptionsWithMethods<T, Methods>,
