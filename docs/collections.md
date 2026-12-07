@@ -487,6 +487,8 @@ await todoServer.deleteMany(['41', '42']);
 
 With `MongoStore`, a batch is one transaction (per 1000 writes, see `batchSize`): one read for all items, one block of sequence numbers for those that actually changed, one bulk write. Clients get all changes of a batch in one message per connection. Other stores write the items one by one, unless they implement `writeMany` (see [Custom stores](#custom-stores)).
 
+**Writes are batched on their own.** Writes that arrive while another one is being written wait for it and are then written together, as if they had been passed to one `putMany`. So code that writes item by item from many places at once - a job that reloads things in parallel - gets batches without collecting them itself. A write that arrives while nothing is written starts at once, so this adds no delay. Each call still gets its own result. Writes that are awaited one after another can't be batched this way. `batchWrites: { wait: 50 }` holds the first write of a batch back for 50 ms to collect more, `batchWrites: false` turns batching off. If a batch fails, all of its writes fail.
+
 **Reading on the server** goes through the server collection, too - without `authorizeRead`, since it is the server's own code:
 
 ```ts
@@ -944,6 +946,7 @@ new ServerCollection({ collection, store, ...options });
 | `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable  |
 | `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate    |
 | `projections`       | `[]`              | projections of the collection that are served along with it - see [Projections](#projections)      |
+| `batchWrites`       | `true`            | write concurrent server writes together - see [Writing on the server](#writing-on-the-server)      |
 | `limits`            | see below         | protection against clients that misbehave                                                          |
 | `onError`           | `console.error`   | `(error, context) => void` for errors that no caller gets to see, e.g. a failed start              |
 
@@ -1077,7 +1080,7 @@ Because step 3 compares what is actually there, nothing has to be remembered abo
 - **Object values are compared field by field in the browser, but exactly in MongoDB.** `{ meta: { a: 1, b: 2 } }` does not match a stored `{ b: 2, a: 1 }` there. Prefer dot notation for nested objects.
 - **No consistency across collections.** Each collection is synchronized on its own.
 - **The changelog holds each change twice**, the item before and after it. Memory per collection and node is bounded by `changelogSize` and `changelogMaxBytes` (10 MB by default) - lower them for collections with large items.
-- **Single server writes are transactions.** Each `put` - also one that changes nothing - is one transaction of its own. Use `putMany` for bulk writes: one transaction per 1000 items.
+- **Single server writes are transactions.** A `put` that is awaited before the next one starts - also one that changes nothing - is one transaction of its own. Concurrent writes are batched (see `batchWrites`), and `putMany` writes one transaction per 1000 items.
 - **Patches only reach clients that are known to have the previous version.** Items that enter a query, and clients whose query is still syncing, get the whole item. Arrays are patched only when entries are appended; any other change to an array sends the whole array.
 - **Compression is up to the transport.** `COLLECTION_DEFLATE` is a recommendation for `ws`; other servers (e.g. behind a proxy that terminates WebSockets) have to enable permessage-deflate themselves.
 - **Backpressure needs a transport that reports when data is sent.** `WebSocketServerConnection` does (with `ws`); other connections can implement `whenWritable()`, otherwise chunks are produced as fast as the store delivers them.

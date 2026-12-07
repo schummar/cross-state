@@ -103,6 +103,14 @@ export interface ServerCollectionOptions<TCollection extends Collection> {
   onError?: (error: unknown, context: string) => void;
   /** Views of the collection that are served along with it - see `createProjection`. They share the store, the changelog and the write path. */
   projections?: readonly Projection<TCollection, any, any, any>[];
+  /**
+   * Batch the server's own writes (`put`, `putMany`, `delete`, `deleteMany`): writes that arrive while another one is being written
+   * are written together afterwards - with `writeMany`, in one transaction. A write that arrives while nothing is written starts at once,
+   * so batching adds no delay. `{ wait }` holds the first write of a batch back for that many ms to collect more.
+   * If a batch fails, all writes of it fail.
+   * @default true
+   */
+  batchWrites?: boolean | { wait: number };
 }
 
 export interface ServerLimits {
@@ -317,6 +325,16 @@ export class ServerCollection<TCollection extends Collection> {
     ConnectionState<TCollection>
   > = new Map();
   protected writeQueue: Queue = queue();
+  /** Server writes that wait for the current write to finish, to be written together */
+  protected openBatch?: {
+    writes: StoreWrite<TCollection>[];
+    callers: {
+      start: number;
+      count: number;
+      resolve: (results: StoreWriteResult<TCollection>[]) => void;
+      reject: (error: unknown) => void;
+    }[];
+  };
   /** Last processed mutation per client. Makes resent mutations idempotent. */
   protected mutations: Map<string, number> = new Map();
   protected cancelBackplane?: () => void;
@@ -657,48 +675,98 @@ export class ServerCollection<TCollection extends Collection> {
     return results.map((result) => !!result && !isConflict(result));
   }
 
-  /** Executes writes of the server itself - in one go, if the store supports it - and passes the changes on. */
+  /**
+   * Executes writes of the server itself - in one go, if the store supports it - and passes the changes on.
+   * Writes that arrive while another one is being written are collected and written together afterwards (see `batchWrites`).
+   */
   protected write(writes: StoreWrite<TCollection>[]): Promise<StoreWriteResult<TCollection>[]> {
-    return this.writeQueue(async () => {
-      if (!this.isReady) {
-        await this.ready;
-      }
+    const { batchWrites = true } = this.options;
 
-      const { store } = this.options;
-      let results: StoreWriteResult<TCollection>[] = [];
+    if (!batchWrites) {
+      return this.writeQueue(() => this.executeWrites(writes));
+    }
 
-      try {
-        if (store.writeMany && writes.length > 1) {
-          results = await store.writeMany(writes);
+    return new Promise((resolve, reject) => {
+      let batch = this.openBatch;
+
+      if (!batch) {
+        const newBatch: NonNullable<typeof this.openBatch> = { writes: [], callers: [] };
+        batch = this.openBatch = newBatch;
+        const wait = typeof batchWrites === 'object' ? batchWrites.wait : 0;
+
+        const run = () =>
+          this.writeQueue(async () => {
+            // Writes of the same tick go into the batch, too
+            await Promise.resolve();
+            if (this.openBatch === newBatch) {
+              this.openBatch = undefined;
+            }
+
+            try {
+              const results = await this.executeWrites(newBatch.writes);
+              for (const caller of newBatch.callers) {
+                caller.resolve(results.slice(caller.start, caller.start + caller.count));
+              }
+            } catch (error) {
+              for (const caller of newBatch.callers) {
+                caller.reject(error);
+              }
+            }
+          });
+
+        if (wait > 0) {
+          setTimeout(() => void run(), wait);
         } else {
-          for (const write of writes) {
-            results.push(
-              await (write.type === 'put'
-                ? store.put(write.item, write.options)
-                : store.delete(write.id, write.options)),
-            );
-          }
+          void run();
         }
-      } catch (error) {
-        // Maybe the store has lost its state, e.g. the database was dropped. Find out, so later changes are passed on.
-        void this.reset();
-        // What has been written so far
-        for (const result of results) {
-          if (result && !isConflict(result) && !isUnchanged(result)) {
-            this.publish(result);
-          }
-        }
-        throw error;
       }
 
+      batch.callers.push({ start: batch.writes.length, count: writes.length, resolve, reject });
+      batch.writes.push(...writes);
+    });
+  }
+
+  protected async executeWrites(
+    writes: StoreWrite<TCollection>[],
+  ): Promise<StoreWriteResult<TCollection>[]> {
+    if (!this.isReady) {
+      await this.ready;
+    }
+
+    const { store } = this.options;
+    let results: StoreWriteResult<TCollection>[] = [];
+
+    try {
+      if (store.writeMany && writes.length > 1) {
+        results = await store.writeMany(writes);
+      } else {
+        for (const write of writes) {
+          results.push(
+            await (write.type === 'put'
+              ? store.put(write.item, write.options)
+              : store.delete(write.id, write.options)),
+          );
+        }
+      }
+    } catch (error) {
+      // Maybe the store has lost its state, e.g. the database was dropped. Find out, so later changes are passed on.
+      void this.reset();
+      // What has been written so far
       for (const result of results) {
         if (result && !isConflict(result) && !isUnchanged(result)) {
           this.publish(result);
         }
       }
+      throw error;
+    }
 
-      return results;
-    });
+    for (const result of results) {
+      if (result && !isConflict(result) && !isUnchanged(result)) {
+        this.publish(result);
+      }
+    }
+
+    return results;
   }
 
   /** @returns the item as the schema outputs it. Throws if it is invalid. */

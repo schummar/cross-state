@@ -110,3 +110,111 @@ describe('sessions', () => {
     }
   });
 });
+
+describe('write batching', () => {
+  /** The first write has reached the store */
+  const inFlight = () => new Promise((resolve) => setTimeout(resolve, 2));
+
+  // like a database: every write takes a while
+  function slowStore() {
+    const inner = new InMemoryStore({ collection: emailCollection });
+    const delay = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const put = vi.fn(async (...args: Parameters<typeof inner.put>) => {
+      await delay();
+      return inner.put(...args);
+    });
+    const writeMany = vi.fn(async (...args: Parameters<typeof inner.writeMany>) => {
+      await delay();
+      return inner.writeMany(...args);
+    });
+    const store: InMemoryStore<typeof emailCollection> = Object.assign(Object.create(inner), {
+      put,
+      writeMany,
+    });
+    return { store, put, writeMany };
+  }
+
+  test('writes that arrive while another one is written are written together', async () => {
+    const { store, put, writeMany } = slowStore();
+    const server = new ServerCollection({ collection: emailCollection, store });
+    await server.ready;
+
+    const first = server.put(createEmail(1));
+    await inFlight();
+    const rest = [2, 3, 4].map((i) => server.put(createEmail(i)));
+    const deleted = server.delete('1');
+
+    expect(await first).toMatchObject({ item: { id: '1' } });
+    const records = await Promise.all(rest);
+    expect(records.map((record) => record.item.id)).toEqual(['2', '3', '4']);
+    expect(await deleted).toBe(true);
+
+    // the first one alone, everything that came in meanwhile in one go
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(writeMany).toHaveBeenCalledTimes(1);
+    expect(writeMany.mock.calls[0]![0]).toHaveLength(4);
+    expect((await server.list()).map((item) => item.id).sort()).toEqual(['2', '3', '4']);
+  });
+
+  test('putMany callers get their own results back', async () => {
+    const { store } = slowStore();
+    const server = new ServerCollection({ collection: emailCollection, store });
+    await server.ready;
+
+    const [a, b, c] = await Promise.all([
+      server.putMany([createEmail(1), createEmail(2)]),
+      server.putMany([createEmail(3)]),
+      server.putMany([createEmail(4), createEmail(5), createEmail(6)]),
+    ]);
+
+    expect(a.map((record) => record.item.id)).toEqual(['1', '2']);
+    expect(b.map((record) => record.item.id)).toEqual(['3']);
+    expect(c.map((record) => record.item.id)).toEqual(['4', '5', '6']);
+  });
+
+  test('wait holds the first write back to collect more', async () => {
+    const { store, put, writeMany } = slowStore();
+    const server = new ServerCollection({
+      collection: emailCollection,
+      store,
+      batchWrites: { wait: 20 },
+    });
+    await server.ready;
+
+    await Promise.all([1, 2, 3].map((i) => server.put(createEmail(i))));
+
+    expect(put).not.toHaveBeenCalled();
+    expect(writeMany).toHaveBeenCalledTimes(1);
+  });
+
+  test('can be turned off', async () => {
+    const { store, put, writeMany } = slowStore();
+    const server = new ServerCollection({ collection: emailCollection, store, batchWrites: false });
+    await server.ready;
+
+    await Promise.all([1, 2, 3].map((i) => server.put(createEmail(i))));
+
+    expect(put).toHaveBeenCalledTimes(3);
+    expect(writeMany).not.toHaveBeenCalled();
+  });
+
+  test('if a batch fails, all its writes fail', async () => {
+    const { store, writeMany } = slowStore();
+    const server = new ServerCollection({
+      collection: emailCollection,
+      store,
+      onError: () => undefined,
+    });
+    await server.ready;
+
+    const first = server.put(createEmail(1));
+    await inFlight();
+    writeMany.mockRejectedValueOnce(new Error('Database down'));
+    const rest = Promise.allSettled([2, 3].map((i) => server.put(createEmail(i))));
+
+    await first;
+    expect(
+      (await rest).map((result) => result.status === 'rejected' && String(result.reason)),
+    ).toEqual(['Error: Database down', 'Error: Database down']);
+  });
+});
