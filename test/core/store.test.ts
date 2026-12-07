@@ -1,7 +1,7 @@
 import { createStore, type Cancel, type Listener } from '../../src';
 import { shallowEqual, strictEqual } from '../../src/lib/equals';
 import { flushPromises } from '../testHelpers';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vite-plus/test';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -346,6 +346,16 @@ describe('static store', () => {
     expect(state.get()).toMatchObject({ x: 2, y: 4, z: 8 });
     expect(reaction1).toHaveBeenCalledTimes(2);
     expect(reaction2).toHaveBeenCalledTimes(2);
+  });
+
+  test('calculated stores infer their type from the return value', () => {
+    const base = createStore({ x: 1 });
+    const derived = createStore(({ use }) => use(base).x);
+    const withSignal = createStore(({ signal }) => (signal.aborted ? 'aborted' : 'running'));
+
+    expectTypeOf(derived.get()).toEqualTypeOf<number>();
+    expectTypeOf(withSignal.get()).toEqualTypeOf<string>();
+    expect(derived.get()).toBe(1);
   });
 
   test('connect', async () => {
