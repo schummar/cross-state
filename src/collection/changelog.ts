@@ -20,7 +20,7 @@ export interface LogEntry<TItem = unknown> extends Change<TItem> {
 }
 
 export interface ChangelogOptions {
-  /** How much memory (estimated) the kept changes may take at most. */
+  /** How much heap (estimated with `estimateHeapSize`) the kept changes may take at most. */
   maxBytes?: number;
 }
 
@@ -108,11 +108,12 @@ export class Changelog<TItem = unknown> {
       return;
     }
 
+    // the entry itself, plus the { item, v } wrappers of both sides
     const size =
-      48 +
-      estimateSize(change.id) +
-      (change.new ? estimateSize(change.new.item) : 0) +
-      (change.old ? estimateSize(change.old.item) : 0);
+      64 +
+      estimateHeapSize(change.id) +
+      (change.new ? 40 + estimateHeapSize(change.new.item) : 0) +
+      (change.old ? 40 + estimateHeapSize(change.old.item) : 0);
 
     if (size > this.maxBytes) {
       // Can't be kept. Neither can anything before it, since the log has to be gapless.
@@ -202,6 +203,73 @@ export function estimateSize(value: unknown, depth = 0): number {
     for (const key in value) {
       if (Object.prototype.hasOwnProperty.call(value, key)) {
         size += key.length + 4 + estimateSize((value as Record<string, unknown>)[key], depth + 1);
+      }
+    }
+  }
+
+  return size;
+}
+
+/**
+ * Roughly how many bytes of V8 heap a value takes (64-bit, without pointer compression, as in Node): object and array
+ * headers, 8 bytes per property or element, string headers, heap numbers. Property names are shared by objects of the
+ * same shape and are not counted. Values that are shared between items are counted for each of them.
+ * Within about 10% for JSON-like data; cheap enough to be done for every change.
+ */
+export function estimateHeapSize(value: unknown, depth = 0): number {
+  switch (typeof value) {
+    case 'string':
+      // one-byte strings; single characters are shared
+      return value.length <= 1 ? 0 : 16 + ((value.length + 7) & ~7);
+
+    case 'number':
+      // small integers are stored in the slot itself, other numbers are boxed
+      return Number.isInteger(value) && Math.abs(value) < 2 ** 30 ? 0 : 16;
+
+    case 'bigint':
+      return 24;
+
+    case 'object':
+      break;
+
+    default:
+      return 0;
+  }
+
+  if (value === null) {
+    return 0;
+  }
+
+  if (value instanceof Date) {
+    return 96;
+  }
+
+  if (depth > 64) {
+    return 0;
+  }
+
+  let size: number;
+
+  if (Array.isArray(value)) {
+    size = value.length > 0 ? 48 + 8 * value.length : 32;
+    for (const entry of value) {
+      size += estimateHeapSize(entry, depth + 1);
+    }
+  } else if (value instanceof Map) {
+    size = 184;
+    for (const [key, entry] of value) {
+      size += 32 + estimateHeapSize(key, depth + 1) + estimateHeapSize(entry, depth + 1);
+    }
+  } else if (value instanceof Set) {
+    size = 184;
+    for (const entry of value) {
+      size += 24 + estimateHeapSize(entry, depth + 1);
+    }
+  } else {
+    size = 24;
+    for (const key in value) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        size += 8 + estimateHeapSize((value as Record<string, unknown>)[key], depth + 1);
       }
     }
   }

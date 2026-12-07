@@ -945,22 +945,22 @@ Things to know:
 new ServerCollection({ collection, store, ...options });
 ```
 
-| Option              | Default           | Meaning                                                                                            |
-| ------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
-| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query at most                         |
-| `chunkBytes`        | `32_000`          | ... and how many bytes (estimated); the next chunk waits until the transport has sent the last one |
-| `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                    |
-| `changelogMaxBytes` | `10_000_000`      | how much memory the changelog may take (estimated from the items); older changes are dropped first |
-| `partialUpdates`    | `true`            | send only what has changed of an item to clients that have its previous version, when smaller      |
-| `verify`            | `'version'`       | what revalidation covers: `'version'` (ids and versions) or `'content'`                            |
-| `writePolicy`       | `'lastWriteWins'` | or `'rejectStale'`                                                                                 |
-| `backplane`         | -                 | connects multiple nodes                                                                            |
-| `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable  |
-| `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate    |
-| `projections`       | `[]`              | projections of the collection that are served along with it - see [Projections](#projections)      |
-| `batchWrites`       | `true`            | write concurrent server writes together - see [Writing on the server](#writing-on-the-server)      |
-| `limits`            | see below         | protection against clients that misbehave                                                          |
-| `onError`           | `console.error`   | `(error, context) => void` for errors that no caller gets to see, e.g. a failed start              |
+| Option              | Default           | Meaning                                                                                                                                      |
+| ------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chunkSize`         | `1000`            | how many items are sent at once during the initial sync of a query at most                                                                   |
+| `chunkBytes`        | `32_000`          | ... and how many bytes (estimated); the next chunk waits until the transport has sent the last one                                           |
+| `changelogSize`     | `1000`            | how many recent changes are kept in memory to catch up clients after short gaps                                                              |
+| `changelogMaxBytes` | `10_000_000`      | how much heap the changelog may take (estimated from the items' shape, within about 10% for JSON-like data); older changes are dropped first |
+| `partialUpdates`    | `true`            | send only what has changed of an item to clients that have its previous version, when smaller                                                |
+| `verify`            | `'version'`       | what revalidation covers: `'version'` (ids and versions) or `'content'`                                                                      |
+| `writePolicy`       | `'lastWriteWins'` | or `'rejectStale'`                                                                                                                           |
+| `backplane`         | -                 | connects multiple nodes                                                                                                                      |
+| `watermarkInterval` | `10_000`          | how often (ms) clients without relevant changes are told that they are up to date; `0` to disable                                            |
+| `gapTimeout`        | `5000`            | how long (ms) to wait for missing changes of other nodes before clients are asked to revalidate                                              |
+| `projections`       | `[]`              | projections of the collection that are served along with it - see [Projections](#projections)                                                |
+| `batchWrites`       | `true`            | write concurrent server writes together - see [Writing on the server](#writing-on-the-server)                                                |
+| `limits`            | see below         | protection against clients that misbehave                                                                                                    |
+| `onError`           | `console.error`   | `(error, context) => void` for errors that no caller gets to see, e.g. a failed start                                                        |
 
 **Memory.** Each changelog entry holds the item before and after the change - roughly twice the size of the item in memory (about 4 kB for an item whose JSON is 1.7 kB). With the defaults that is up to 1000 entries or 10 MB per collection and node, whichever is reached first. A smaller log costs nothing but more revalidations after reconnects.
 
