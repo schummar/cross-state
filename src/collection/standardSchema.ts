@@ -33,3 +33,40 @@ export function formatIssues(issues: readonly StandardSchemaIssue[]): string {
     })
     .join(', ');
 }
+
+type SchemaOutput<S> = S extends StandardSchemaV1<any, infer O> ? O : never;
+type SchemaInput<S> = S extends StandardSchemaV1<infer I, any> ? I : never;
+/** Without index signatures, as loose object schemas have them: interfaces don't */
+type KnownKeys<O> = {
+  [
+    K in keyof O as string extends K
+      ? never
+      : number extends K
+        ? never
+        : symbol extends K
+          ? never
+          : K
+  ]: O[K];
+};
+
+/**
+ * Types items whose full shape is defined elsewhere, e.g. responses of an external API, without a cast:
+ * the schema checks what the collection relies on (at least the id) and lets the rest pass, the items are typed as `T`.
+ * `T` must fit the schema's output, so the schema can't check something that `T` contradicts.
+ *
+ * @example
+ * const repos = createCollection({
+ *   domain: 'repos',
+ *   schema: typedSchema<GitRepository>()(z.looseObject({ id: z.string() })),
+ *   id: 'id',
+ * });
+ */
+export function typedSchema<T>() {
+  return <S extends StandardSchemaV1<any, any>>(
+    schema: S &
+      ([T] extends [KnownKeys<SchemaOutput<S>>]
+        ? unknown
+        : { '~typedSchema': 'T does not fit the schema output' }),
+  ): StandardSchemaV1<SchemaInput<S>, T> =>
+    schema as unknown as StandardSchemaV1<SchemaInput<S>, T>;
+}
