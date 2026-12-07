@@ -50,6 +50,18 @@ export const todos = createCollection({
 });
 ```
 
+Items whose type is defined elsewhere, such as responses of an external API, don't need a full schema. `typedSchema<T>()` types them as `T` and lets the schema check only what the collection relies on. `T` must fit the schema's output:
+
+```ts
+import { createCollection, typedSchema } from 'cross-state/collection';
+
+export const repos = createCollection({
+  domain: 'repos',
+  schema: typedSchema<GitRepository>()(z.looseObject({ id: z.string() })),
+  id: 'id',
+});
+```
+
 ### Start a server
 
 A `ServerCollection` connects a collection with a store. Every incoming socket becomes a connection.
