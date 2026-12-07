@@ -1,4 +1,4 @@
-import { Changelog, estimateSize, type Change } from '@collection/changelog';
+import { Changelog, estimateHeapSize, estimateSize, type Change } from '@collection/changelog';
 import { describe, expect, test } from 'vite-plus/test';
 
 function change(seq: number): Change<{ id: string }> {
@@ -122,6 +122,28 @@ describe('changelog', () => {
 
     expect(log.length).toBe(10);
     expect(log.since(4995)?.map((x) => x.seq)).toEqual([4996, 4997, 4998, 4999, 5000]);
+  });
+
+  test('estimates heap sizes close to what V8 takes', () => {
+    // sizes measured with process.memoryUsage() on Node 26 (64-bit)
+    expect(estimateHeapSize({ a: 1, b: 2, c: 3 })).toBe(48);
+    expect(estimateHeapSize([1, 2, 3])).toBe(72);
+    expect(estimateHeapSize('abcdefghijklmnopqrst')).toBe(40);
+    expect(estimateHeapSize({ a: 0.5 })).toBe(48);
+    expect(estimateHeapSize(new Date())).toBe(96);
+  });
+
+  test('counts heap size against maxBytes', () => {
+    const item = { id: 'a', text: 'x'.repeat(1000) };
+    const entrySize = 64 + estimateHeapSize('a') + 40 + estimateHeapSize(item);
+    const log = new Changelog<typeof item>(100, 0, { maxBytes: entrySize * 3 });
+
+    for (let seq = 1; seq <= 10; seq++) {
+      log.add({ seq, id: 'a', old: null, new: { item, v: seq } });
+    }
+
+    expect(log.byteSize).toBe(entrySize * 3);
+    expect(log.length).toBe(3);
   });
 
   test('estimates sizes close to the length of the JSON', () => {
