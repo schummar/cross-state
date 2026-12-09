@@ -19,3 +19,4 @@ testResults.xml
 .worktrees
 
 .vitest/
+*.whl

@@ -299,26 +299,33 @@ describe('rejected mutations', () => {
     await expect(client.put(createEmail(2, { userId: '1' }))).rejects.toMatchObject({
       rejection: { reason: 'forbidden' },
     });
-    await expect(client.delete('2')).rejects.toMatchObject({
-      rejection: { type: 'delete', id: '2', reason: 'forbidden' },
-    });
+    // They can't read the item, so they are not told that it exists: The answer is the same as for an item that is not there
+    await expect(client.delete('2')).resolves.toBeUndefined();
+    await expect(client.delete('missing')).resolves.toBeUndefined();
     expect(store.get('2')?.item).toEqual(exampleEmails[1]);
   });
 
   test('a forbidden delete is rolled back', async () => {
-    const { createPeer } = setupPrivate();
-    const { client } = createPeer({ id: '0', name: 'Admin', isAdmin: true });
-    const reader = createPeer(alice).client;
+    // Everybody reads everything, but only the owner writes
+    const collection = createCollection({
+      ...privateEmailCollection,
+      domain: 'readableEmail',
+      authorizeRead: 'allow-all',
+    });
+    const store = new InMemoryStore({ collection, initialData: exampleEmails });
+    const server = new ServerCollection({ collection, store });
+    const link = new DirectConnection<User>({
+      user: alice,
+      accept: (connection) => server.connect(connection),
+    });
+    const reader = createClientCollection({ collection, connection: link.client });
     using _ = reader.getQuery({}).subscribe(() => undefined);
-    using __ = client.getQuery({}).subscribe(() => undefined);
     await settle();
-
-    await client.put(createEmail(1, { userId: '2' }));
-    await settle();
-    expect(ids(reader.items)).toEqual(['3']);
 
     const promise = reader.delete('2');
     await expect(promise).rejects.toThrow('Mutation rejected: forbidden');
+    expect(ids(reader.items)).toEqual(['1', '2', '3']);
+    expect(store.get('2')?.item).toEqual(exampleEmails[1]);
   });
 
   test('an invalid item is rejected', async () => {

@@ -1075,8 +1075,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       case 'remove': {
-        const [, id, seq] = message;
-        this.applyRemove(simpleHash(id), seq);
+        const [, id, seq, tombstone] = message;
+        this.applyRemove(simpleHash(id), seq, tombstone ?? seq);
         break;
       }
 

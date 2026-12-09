@@ -11,6 +11,8 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
   addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
   addEventListener(type: 'close', listener: () => void): void;
+  /** `ws` reports protocol violations of the peer here. Without a listener, they would end the process. */
+  addEventListener(type: 'error', listener: (event: unknown) => void): void;
 }
 
 export interface WebSocketServerConnectionOptions {
@@ -18,6 +20,12 @@ export interface WebSocketServerConnectionOptions {
    * @default 1_000_000
    */
   maxMessageSize?: number;
+  /** How much (characters of JSON) may wait to be sent. A client that does not read what it has asked for - or what changes for it -
+   * is disconnected at that point, instead of being buffered for without limit. It catches up when it connects again.
+   * Only effective for sockets whose `send` takes a callback, like those of `ws`.
+   * @default 32_000_000
+   */
+  maxBufferedSize?: number;
 }
 
 /**
@@ -70,6 +78,11 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
     ws.addEventListener('close', () => {
       this.notifyClose();
     });
+
+    // E.g. an invalid frame. The socket is of no use anymore - and without a listener, `ws` would throw the error as uncaught exception.
+    ws.addEventListener('error', () => {
+      this.close();
+    });
   }
 
   send(domain: string, messages: CollectionDownMessage[]): void {
@@ -77,11 +90,21 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
       return;
     }
 
+    const data = JSON.stringify([domain, messages]);
+    const size = this.ws.send.length < 2 ? 0 : data.length;
+
+    if (this.buffered + size > (this.options.maxBufferedSize ?? 32_000_000) && this.buffered > 0) {
+      // The client does not take what it is sent. It will catch up after it has reconnected.
+      this.close();
+      return;
+    }
+
     try {
       this.inFlight++;
-      this.ws.send(JSON.stringify([domain, messages]), () => this.sent());
+      this.buffered += size;
+      this.ws.send(data, () => this.sent(size));
     } catch {
-      this.sent();
+      this.sent(size);
       // The socket is closing. The client will catch up after it has reconnected.
     }
   }
@@ -91,10 +114,13 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
    * or they may not connect anymore: The client then stops reconnecting on its own.
    */
   protected inFlight = 0;
+  /** Characters that have been handed to the socket, but not to the network yet */
+  protected buffered = 0;
   protected waiters: (() => void)[] = [];
 
-  protected sent(): void {
+  protected sent(size = 0): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
+    this.buffered = Math.max(0, this.buffered - size);
 
     if (this.inFlight <= 1) {
       for (const resolve of this.waiters.splice(0)) {

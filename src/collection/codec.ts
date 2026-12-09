@@ -143,6 +143,11 @@ export function decode(value: unknown): unknown {
   let result: Record<string, unknown> | undefined;
 
   for (const [index, key] of keys.entries()) {
+    if (key === '__proto__') {
+      // Nothing that `encode` would produce from the objects we send. Copied into a new object, it would become that object's prototype.
+      throw new Error('Invalid encoding: __proto__');
+    }
+
     const item = (value as Record<string, unknown>)[key];
     const marked = key.startsWith(MARK);
 
