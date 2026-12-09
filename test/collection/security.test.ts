@@ -655,3 +655,124 @@ describe('encoding', () => {
     expect(answers.at(-1)?.[0]).toBe('init');
   });
 });
+
+describe('changes that are written together', () => {
+  test('a change that has to be done again is not mistaken for one that was sent again', async () => {
+    const { store, open } = setupPrivate();
+    const connection = open();
+    const writeMany = store.writeMany.bind(store);
+
+    // Somebody else has written the first item in the meantime
+    vi.spyOn(store, 'writeMany').mockImplementationOnce((writes) => [
+      { conflict: true },
+      ...writeMany(writes.slice(1)),
+    ]);
+
+    await connection.up(
+      ['put', ['c', 2], createEmail(101), null],
+      ['put', ['c', 3], createEmail(102), null],
+    );
+
+    expect(store.get('101')).not.toBeNull();
+    expect(store.get('102')).not.toBeNull();
+    expect(connection.ops('reject')).toEqual([]);
+    expect(connection.ops('ack').map((ack) => [ack[1], typeof ack[2]])).toEqual(
+      expect.arrayContaining([
+        [['c', 2], 'number'],
+        [['c', 3], 'number'],
+      ]),
+    );
+  });
+
+  test('if telling others about a change fails, the change is still confirmed once', async () => {
+    let calls = 0;
+    const store = new InMemoryStore({ collection: privateEmailCollection });
+    const onError = vi.fn();
+    const server = new ServerCollection({
+      collection: privateEmailCollection,
+      store,
+      onError,
+      backplane: {
+        publish() {
+          if (++calls === 2) {
+            throw new Error('Backplane is down');
+          }
+        },
+        subscribe: () => () => undefined,
+      },
+    });
+    const connection = new RawConnection<User>(privateEmailCollection.domain, alice);
+    server.connect(connection);
+
+    await connection.up(
+      ['put', ['c', 1], createEmail(101), null],
+      ['put', ['c', 2], createEmail(102), null],
+      ['put', ['c', 3], createEmail(103), null],
+    );
+
+    expect(connection.ops('reject')).toEqual([]);
+    expect(connection.ops('ack').map((ack) => ack[1])).toEqual([
+      ['c', 1],
+      ['c', 2],
+      ['c', 3],
+    ]);
+    expect(onError).toHaveBeenCalled();
+
+    // The connection can still write as much as before
+    await connection.up(['put', ['c', 4], createEmail(104), null]);
+    expect(store.get('104')).not.toBeNull();
+  });
+
+  test('a change that the store can not handle only fails itself', async () => {
+    const { store, open, onError } = setupPrivate();
+    const victim = open();
+    const attacker = open(bob);
+
+    vi.spyOn(store, 'getMany').mockImplementationOnce(() => {
+      throw new Error('The store can not handle one of the ids');
+    });
+
+    attacker.receive(
+      attacker.domain,
+      encodeMessages([['delete', ['a', 1], 'whatever', null]] as CollectionUpMessage[]),
+    );
+    await victim.up(
+      ['put', ['v', 1], createEmail(101), null],
+      ['put', ['v', 2], createEmail(102), null],
+    );
+
+    expect(victim.ops('reject')).toEqual([]);
+    expect(store.get('101')).not.toBeNull();
+    expect(store.get('102')).not.toBeNull();
+    expect(onError).toHaveBeenCalled();
+  });
+
+  test('ids that a database would refuse are invalid', async () => {
+    const { open } = setupPrivate();
+    const connection = open();
+
+    for (const id of [
+      { 'x\0y': 1 },
+      { '': 1 },
+      'x'.repeat(2000),
+      Array.from({ length: 100 }, () => 1),
+    ]) {
+      const answers = await connection.up(['delete', ['c', 1], id, null]);
+      expect(answers.filter(([op]) => op === 'ack' || op === 'reject')).toEqual([]);
+    }
+  });
+
+  test('a put with a version on an item that the user can not see is answered like for a missing item', async () => {
+    const { open } = setupPrivate();
+    const connection = open(bob);
+    const mine = (id: number) => createEmail(id, { userId: bob.id });
+
+    const hidden = await connection.up(['put', ['c', 1], mine(1), 999, true]);
+    const missing = await connection.up(['put', ['c', 2], mine(77), 999, true]);
+
+    expect(hidden.map(([op, , reason]) => [op, reason])).toEqual(
+      missing.map(([op, , reason]) => [op, reason]),
+    );
+    expect(missing[0]?.[0]).toBe('reject');
+  });
+});

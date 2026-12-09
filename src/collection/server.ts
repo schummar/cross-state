@@ -1974,31 +1974,54 @@ export class ServerCollection<TCollection extends Collection> {
 
     type Entry = { job: MutationJob; draft: MutationDraft };
     const batch: Entry[] = [];
-    /** Changes that are processed on their own afterwards, in the order in which they arrived */
-    const later: MutationJob[] = [];
+    /**
+     * Changes that are processed on their own afterwards, in the order in which they arrived.
+     * Whether a change is one that the client sends again is decided here and now: later on, a newer change of the same client may be done already.
+     */
+    const later: { job: MutationJob; resend: boolean }[] = [];
     const ids = new Set<string>();
+    const clients = new Set<string>();
+    const seen = new Set<string>();
+    const finished = new Set<MutationJob>();
 
     const finish = (job: MutationJob) => {
-      job.server.trackMutation(job.message[1]);
-      job.done();
+      if (!finished.has(job)) {
+        finished.add(job);
+        job.server.trackMutation(job.message[1]);
+        job.done();
+      }
     };
 
     const fail = (job: MutationJob, error: unknown) => {
       job.server.reportError(error, 'Failed to process mutation');
-      job.server.send(job.connection, [['reject', job.message[1], 'error']]);
-      finish(job);
+
+      if (!finished.has(job)) {
+        job.server.send(job.connection, [['reject', job.message[1], 'error']]);
+        finish(job);
+      }
     };
 
     for (const job of jobs) {
       const { server, connection, state, message } = job;
+      const [clientId, n] = message[1];
+      const mutationKey = `${n}:${clientId}`;
 
       if (server.connections.get(connection) !== state) {
         job.done();
         continue;
       }
 
-      if (server.wasProcessed(message[1])) {
-        later.push(job);
+      if (server.wasProcessed(message[1]) || seen.has(mutationKey)) {
+        clients.add(clientId);
+        later.push({ job, resend: true });
+        continue;
+      }
+
+      seen.add(mutationKey);
+
+      if (clients.has(clientId)) {
+        // An earlier change of this client waits, so this one does as well - the order of a client's changes is kept.
+        later.push({ job, resend: false });
         continue;
       }
 
@@ -2012,9 +2035,10 @@ export class ServerCollection<TCollection extends Collection> {
 
         const key = simpleHash(draft.id);
 
-        if (ids.has(key) || later.length > 0) {
-          // Changes to the same item build on each other. And whatever follows a change that has to wait, waits as well - so the order is kept.
-          later.push(job);
+        if (ids.has(key)) {
+          // Changes to the same item build on each other
+          clients.add(clientId);
+          later.push({ job, resend: false });
         } else {
           ids.add(key);
           batch.push({ job, draft });
@@ -2026,6 +2050,7 @@ export class ServerCollection<TCollection extends Collection> {
 
     const written: Entry[] = [];
     const writes: StoreWrite<TCollection>[] = [];
+    const retry: MutationJob[] = [];
 
     try {
       const olds = batch.length > 0 ? await this.getMany(batch.map(({ draft }) => draft.id)) : [];
@@ -2048,13 +2073,18 @@ export class ServerCollection<TCollection extends Collection> {
       }
 
       const results = writes.length > 0 ? await this.writeMany(writes) : [];
-      const retry: MutationJob[] = [];
 
       for (const [index, { job, draft }] of written.entries()) {
         const result = results[index] ?? null;
 
         if (!isConflict(result)) {
-          job.server.settle(draft, result);
+          try {
+            job.server.settle(draft, result);
+          } catch (error) {
+            // The item is written. Clients that miss the change now, get it with their next sync.
+            job.server.reportError(error, 'Failed to publish change');
+          }
+
           finish(job);
         } else if (draft.checked) {
           draft.reject('conflict');
@@ -2064,18 +2094,24 @@ export class ServerCollection<TCollection extends Collection> {
           retry.push(job);
         }
       }
-
-      later.unshift(...retry);
-      written.length = 0;
     } catch (error) {
-      for (const { job } of written.length > 0 ? written : batch) {
-        fail(job, error);
+      // The store has refused the changes as a whole - maybe because of a single one that it can't handle.
+      // So each of them is tried on its own, and only those that really fail are rejected.
+      this.reportError(error, 'Failed to write changes together');
+
+      for (const { job } of batch) {
+        if (!finished.has(job) && !retry.includes(job)) {
+          retry.push(job);
+        }
       }
     }
 
-    for (const job of later) {
-      await job.server.mutate(job.connection, job.state, job.message);
-      job.done();
+    for (const { job, resend } of [...retry.map((job) => ({ job, resend: false })), ...later]) {
+      if (!finished.has(job)) {
+        await job.server.mutate(job.connection, job.state, job.message, resend);
+        finished.add(job);
+        job.done();
+      }
     }
   }
 
@@ -2110,6 +2146,8 @@ export class ServerCollection<TCollection extends Collection> {
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     state: ConnectionState<TCollection>,
     message: MutationMessage,
+    /** Whether the client sends the change again. If not given, that is found out here. */
+    resend?: boolean,
   ): Promise<void> {
     const { collection, store } = this.options;
     const [op, mutationId, payload] = message;
@@ -2118,7 +2156,7 @@ export class ServerCollection<TCollection extends Collection> {
       return;
     }
 
-    if (this.wasProcessed(mutationId)) {
+    if (resend ?? this.wasProcessed(mutationId)) {
       // Has been processed before, the client just did not get the answer.
       // If the item is still as this change has left it, the client learns its version: Its next change to the item can build on that.
       // Only for items that the user may read - otherwise the answer would tell them what items they can't see are like.
@@ -2346,7 +2384,7 @@ export class ServerCollection<TCollection extends Collection> {
       item = draft.value as GetParam<TCollection, 'item'>;
 
       if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
-        draft.reject('forbidden');
+        draft.reject(await this.refusal(connection, draft, old, readable, item));
         return undefined;
       }
 
@@ -2459,7 +2497,11 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
-      reject('forbidden');
+      draft.reject(
+        op === 'update' && !readable
+          ? 'conflict'
+          : await this.refusal(connection, draft, old, readable, item),
+      );
       return undefined;
     }
 
@@ -2477,6 +2519,31 @@ export class ServerCollection<TCollection extends Collection> {
   }
 
   /** Last step of a change: It has been written - pass it on and tell the client. */
+  /**
+   * How a `put` is refused that the user may not do. If it hits an item that the user can't see, the answer is the one that they would get
+   * if the item did not exist - as far as that is possible: An unconditional `put` that the user could do if the item did not exist is refused here.
+   */
+  protected async refusal(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+    readable: boolean,
+    item: GetParam<TCollection, 'item'>,
+  ): Promise<'forbidden' | 'conflict'> {
+    if (
+      old &&
+      !readable &&
+      draft.op === 'put' &&
+      draft.checked &&
+      draft.baseVersion !== null &&
+      (await this.mayWrite(connection, null, item))
+    ) {
+      return 'conflict';
+    }
+
+    return 'forbidden';
+  }
+
   protected settle(
     draft: MutationDraft,
     result: Exclude<StoreWriteResult<TCollection>, StoreConflict>,
@@ -2582,10 +2649,15 @@ export class ServerCollection<TCollection extends Collection> {
 
     this.applyChange(change);
 
-    this.options.backplane?.publish(this.options.collection.domain, {
-      node: this.nodeId,
-      change,
-    } satisfies BackplaneMessage<TCollection>);
+    try {
+      this.options.backplane?.publish(this.options.collection.domain, {
+        node: this.nodeId,
+        change,
+      } satisfies BackplaneMessage<TCollection>);
+    } catch (error) {
+      // The change is written and the clients of this node have it. Other nodes notice the gap and read it from the store.
+      this.reportError(error, 'Failed to publish change');
+    }
   }
 
   /**

@@ -88,7 +88,7 @@ export interface ProjectionOptions<
   /**
    * Turns what a user has written back into a stored item. `item` is the stored item, or null if it is about to be created.
    * `projection` has been parsed with `schema`. The result is validated with the schema of the base collection.
-   * @default (item, projection) => ({ ...item, ...projection }) - a shallow merge
+   * @default The fields that the user can see are replaced by `projection`: a visible field that is left out is removed. Hidden fields stay.
    */
   merge?: (item: BaseItem<TBase> | null, projection: TItem, user: TUser) => BaseItem<TBase>;
   /** Decides what a user can read - as a filter on the stored items. Runs on the server only. @default 'allow-all' */

@@ -68,11 +68,14 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
           messages: CollectionUpMessage[],
         ];
       } catch {
+        this.close();
         return;
       }
 
       if (Array.isArray(parsed) && typeof parsed[0] === 'string' && Array.isArray(parsed[1])) {
         this.receive(parsed[0], parsed[1]);
+      } else {
+        this.close();
       }
     });
 

@@ -127,6 +127,29 @@ describe('storageUser', () => {
     expect(second.client.items).toHaveLength(3);
   });
 
+  test('a tab of the previous user that is still open does not hand its data to the next user', async () => {
+    const { createPeer } = setup();
+    const storage = new TestStorage();
+
+    const first = createPeer(undefined, { storage, locks: false, storageUser: 'user-1' });
+    using _1 = first.client.getQuery({}).subscribe(() => undefined);
+    await settle(40);
+
+    const second = createPeer(undefined, { storage, locks: false, storageUser: 'user-2' });
+    second.link.disconnect();
+    using _2 = second.client.getQuery({}).subscribe(() => undefined);
+    await settle(40);
+    await first.client.flushStorage();
+    await settle(40);
+
+    // The first tab goes on as before, and the second one gets nothing of it
+    expect(first.client.items).toHaveLength(3);
+    expect(second.client.items).toEqual([]);
+
+    first.client.dispose();
+    second.client.dispose();
+  });
+
   test('the same user gets their data back', async () => {
     const { createPeer, store } = setup();
     const storage = new TestStorage();

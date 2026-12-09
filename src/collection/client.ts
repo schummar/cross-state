@@ -80,10 +80,11 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
    */
   storage?: ClientStorageBackend;
   /**
-   * Identifies the user that the stored data belongs to, e.g. their id. If the storage holds the data of somebody else - or of nobody in particular -
-   * it is cleared before it is used: The new user does not get to see the items of the previous one, and changes that the previous user
-   * has not sent yet (`persistPending`) are not sent in the name of the new one.
-   * Without it, that is up to you: call `clearStorage()` when the user signs out.
+   * Identifies the user that the stored data belongs to, e.g. their id. Each user gets their own part of the storage:
+   * The new user does not get to see the items of the previous one, and changes that the previous user has not sent yet (`persistPending`)
+   * are not sent in the name of the new one - also while a tab of the previous user is still open.
+   * What a user has stored stays on the device until it is cleared: call `clearStorage()` when the user signs out.
+   * Without `storageUser`, keeping users apart is up to you.
    */
   storageUser?: string;
   /**
@@ -392,12 +393,15 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     }
 
     if (options.storage) {
-      this.storage = new ClientStorage(
-        options.storage,
-        options.storageKey ?? `cross-state:collection:${collection.domain}:`,
-      );
+      // Each user has their own part of the storage - and with it their own lock and their own way of telling other tabs to clear it.
+      // So a tab that still belongs to the previous user can neither hand its data to the next one, nor write it back.
+      const storageKey =
+        (options.storageKey ?? `cross-state:collection:${collection.domain}:`) +
+        (options.storageUser === undefined
+          ? ''
+          : `user:${encodeURIComponent(options.storageUser)}:`);
 
-      const storageKey = options.storageKey ?? `cross-state:collection:${collection.domain}:`;
+      this.storage = new ClientStorage(options.storage, storageKey);
 
       // Tells other clients of the same storage - in other tabs - that it is being cleared
       const Channel = (globalThis as { BroadcastChannel?: typeof BroadcastChannel })
@@ -457,13 +461,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
 
       const { storage } = this;
 
-      const start = (state: StoredState): void | Promise<void> => {
-        if (this.isForeign(state)) {
-          // Somebody else's data. Nothing of it is used - also not by clients in other tabs.
-          this.clearChannel?.postMessage({ clear: this.clientId });
-          return storage.clearAll().then(() => this.load({ mutations: [], meta: null }));
-        }
-
+      const start = (state: StoredState): void => {
         this.load(state);
       };
 
@@ -2209,7 +2207,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.storage?.setMeta((): StoredMeta => {
       return {
         epoch: this.epoch,
-        user: this.options.storageUser,
         queries: Array.from(this.queries.values())
           .filter((collQuery) => collQuery.cursor !== null)
           .map((collQuery) => ({
@@ -2219,17 +2216,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           })),
       };
     });
-  }
-
-  /** Whether what the storage holds belongs to another user than the one this client is for - see `storageUser` */
-  protected isForeign(state: StoredState): boolean {
-    const { storageUser } = this.options;
-
-    return (
-      storageUser !== undefined &&
-      (state.meta !== null || state.mutations.length > 0) &&
-      state.meta?.user !== storageUser
-    );
   }
 
   /**
@@ -2253,11 +2239,6 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const merge = (state: StoredState): void | Promise<void> => {
       if (this.disposed) {
         return;
-      }
-
-      if (this.isForeign(state)) {
-        // The client that was in charge before belonged to somebody else. Nothing of what it has left is used.
-        return storage.clearAll().then(() => merge({ mutations: [], meta: null }));
       }
 
       storage.writable = true;

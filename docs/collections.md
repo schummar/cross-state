@@ -557,7 +557,7 @@ The user is whatever you pass to the connection: `new WebSocketServerConnection(
 
 The check and the write belong together: an item is only written if it is still the one that the rule has seen. If somebody else has changed it in between - another server, another application - the rule is asked again for the new state.
 
-**What users can't read, they can't probe.** To a user, an item that they may not read looks like one that does not exist: asking for it by id gets the same answer, and so does trying to change or delete it (unless the write rule allows it, of course). Error messages about an item's content only go to users who may read it.
+**What users can't read, they can't probe.** To a user, an item that they may not read looks like one that does not exist: asking for it by id gets the same answer, and so does trying to change or delete it (unless the write rule allows it, of course). One case can't be hidden: creating an item under an id that is taken by an item the user can't see is refused, where it would work for a free id - so use ids that can't be guessed if that matters. Error messages about an item's content only go to users who may read it.
 
 ### When rights change
 
@@ -858,7 +858,9 @@ Not every session ends with a sign-out - it may expire, or the tab is simply clo
 createClientCollection({ collection: todos, connection, storage, storageUser: user.id });
 ```
 
-If the storage holds the data of somebody else - or data that was stored without `storageUser` - the client clears it before using anything of it. The next user neither sees the previous user's items, nor are the previous user's unsent changes (`persistPending`) sent in their name. Alternatively, give each user their own `storageKey`: then the data of several users stays on the device side by side.
+Each user then has their own part of the storage. The next user neither sees the previous user's items, nor are the previous user's unsent changes (`persistPending`) sent in their name - also while a tab of the previous user is still open. What a user has stored stays on the device until it is cleared, so still call `clearStorage()` on sign-out where you can.
+
+If you share one connection between tabs with a `TabConnection`, give it a `name` per user as well: otherwise a tab of the next user would talk through the connection of the previous one.
 
 To remove the IndexedDB database itself, `await storage.destroy()` deletes it and closes the connections of other tabs. Using the storage again creates a new, empty database, so dispose or clear the clients that use it first.
 
