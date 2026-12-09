@@ -572,7 +572,8 @@ describe('limits', () => {
     await settle();
 
     expect(connection.isClosed).toBe(true);
-    expect(list.mock.calls.length).toBeLessThanOrEqual(50);
+    // 50 per second - and the second may change while they are processed
+    expect(list.mock.calls.length).toBeLessThanOrEqual(100);
   });
 
   test('a query that is started again and again is only synced once at a time', async () => {
