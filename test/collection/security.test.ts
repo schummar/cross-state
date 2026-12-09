@@ -1,5 +1,12 @@
 // @vitest-environment node
-import { alice, bob, createEmail, exampleEmails, privateEmailCollection, type User } from './fixtures';
+import {
+  alice,
+  bob,
+  createEmail,
+  exampleEmails,
+  privateEmailCollection,
+  type User,
+} from './fixtures';
 import { decodeMessages, encodeMessages } from '@collection/codec';
 import { createCollection, createProjection } from '@collection/collection';
 import { ServerConnection } from '@collection/connection';
@@ -227,6 +234,32 @@ describe('projections', () => {
     expect(await query({ name: 'Two' })).toEqual(['2']);
   });
 
+  test('a put replaces what the client sees: fields it leaves out are removed, hidden ones stay', async () => {
+    const withFlag = createProjection(accountCollection, {
+      domain: 'accountWithFlag',
+      schema: Account.pick({ id: true, name: true, flag: true }),
+      authorizeWrite: 'allow-all',
+    });
+    const store = new InMemoryStore({ collection: accountCollection, initialData: accounts });
+    const server = new ServerCollection({
+      collection: accountCollection,
+      store,
+      projections: [withFlag],
+    });
+    const connection = new RawConnection<unknown>(withFlag.domain);
+    server.connect(connection);
+
+    const answers = await connection.up(['put', ['c', 1], { id: '1', name: 'Renamed' }, null]);
+
+    expect(answers).toEqual([['ack', ['c', 1], 4]]);
+    expect(store.get('1')?.item).toEqual({
+      id: '1',
+      name: 'Renamed',
+      ownerId: 'alice',
+      pin: '1111',
+    });
+  });
+
   test('live changes are matched the same way', async () => {
     const { server, connection } = setup();
     await connection.up(['enable', 'q', { pin: { $ne: '1111' } }, null]);
@@ -277,7 +310,12 @@ describe('changes that are sent again', () => {
     connection.received.length = 0;
 
     expect(
-      await connection.up(['update', ['attacker', 1], { id: '1', ops: [['subject', 'Hello 1']] }, null]),
+      await connection.up([
+        'update',
+        ['attacker', 1],
+        { id: '1', ops: [['subject', 'Hello 1']] },
+        null,
+      ]),
     ).toEqual([['ack', ['attacker', 1], 1]]);
   });
 });
@@ -291,17 +329,20 @@ describe('ids', () => {
     ['update', ['update', ['c', 1], { id: { $ne: null }, ops: [] }, null]],
     ['nested', ['fetch', [{ a: { $in: ['1'] } }]]],
     ['null', ['fetch', [null]]],
-  ])('%s: something that is not an id ends the connection before it reaches the store', async (_name, message) => {
-    const { open, store } = setupPrivate();
-    const get = vi.spyOn(store, 'get');
-    const connection = open();
+  ])(
+    '%s: something that is not an id ends the connection before it reaches the store',
+    async (_name, message) => {
+      const { open, store } = setupPrivate();
+      const get = vi.spyOn(store, 'get');
+      const connection = open();
 
-    const answers = await connection.up(message);
+      const answers = await connection.up(message);
 
-    expect(connection.isClosed).toBe(true);
-    expect(answers).toEqual([]);
-    expect(get).not.toHaveBeenCalled();
-  });
+      expect(connection.isClosed).toBe(true);
+      expect(answers).toEqual([]);
+      expect(get).not.toHaveBeenCalled();
+    },
+  );
 
   test('an item with something else as id is not stored', async () => {
     const collection = createCollection({
@@ -434,7 +475,12 @@ describe('authorization', () => {
       return put(item, options);
     });
 
-    const answers = await connection.up(['put', ['c', 1], createEmail(1, { subject: 'Mine' }), null]);
+    const answers = await connection.up([
+      'put',
+      ['c', 1],
+      createEmail(1, { subject: 'Mine' }),
+      null,
+    ]);
 
     expect(answers).toEqual([['reject', ['c', 1], 'forbidden', undefined]]);
     expect(store.get('1')?.item.userId).toBe(bob.id);
@@ -570,7 +616,12 @@ describe('limits', () => {
     const connection = open(alice);
 
     const answers = await connection.up(
-      ...Array.from({ length: 5 }, (_, index) => ['delete', [`client${index}`, 1], 'missing', null]),
+      ...Array.from({ length: 5 }, (_, index) => [
+        'delete',
+        [`client${index}`, 1],
+        'missing',
+        null,
+      ]),
     );
     expect(answers.map((answer) => answer[0])).toEqual(['ack', 'ack', 'ack', 'reject', 'reject']);
 
@@ -581,7 +632,9 @@ describe('limits', () => {
 
 describe('encoding', () => {
   test('__proto__ as key is refused', () => {
-    const message = JSON.parse('[["put",["c",1],{"id":"1","__proto__":{"isAdmin":true},"d":"~d0"},null]]');
+    const message = JSON.parse(
+      '[["put",["c",1],{"id":"1","__proto__":{"isAdmin":true},"d":"~d0"},null]]',
+    );
 
     expect(() => decodeMessages(message)).toThrow('Invalid encoding');
   });

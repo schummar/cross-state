@@ -4,7 +4,7 @@ on:
   push:
     branches: [master, next]
   pull_request:
-    branches: [master, next]
+    branches: [master, next, feature/collection]
 
 env:
   VOLTA_FEATURE_PNPM: 1

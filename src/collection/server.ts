@@ -1924,10 +1924,7 @@ export class ServerCollection<TCollection extends Collection> {
         if (
           current &&
           shown !== undefined &&
-          deepEqual(
-            shown,
-            op === 'update' ? applyChangeOps(shown as object, payload.ops) : payload,
-          )
+          deepEqual(shown, op === 'update' ? applyChangeOps(shown as object, payload.ops) : payload)
         ) {
           v = current.v;
         }
@@ -2226,9 +2223,21 @@ export class ServerCollection<TCollection extends Collection> {
         return;
       }
 
-      const merged = projection.merge
-        ? projection.merge(old?.item ?? null, parsed, connection.user)
-        : { ...old?.item, ...parsed };
+      let merged: unknown;
+
+      if (projection.merge) {
+        merged = projection.merge(old?.item ?? null, parsed, connection.user);
+      } else {
+        // What the client sees of the item is replaced: A visible field that it has left out is removed. Hidden fields stay.
+        const rest: Record<string, unknown> = { ...old?.item };
+        const shown = old ? this.present(old.item, state) : undefined;
+
+        for (const key of Object.keys((shown as object | undefined) ?? {})) {
+          delete rest[key];
+        }
+
+        merged = { ...rest, ...parsed };
+      }
       const item = (await validate(base.schema, merged)) as
         | GetParam<TCollection, 'item'>
         | undefined;

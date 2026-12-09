@@ -87,26 +87,38 @@ const todoServer = new ServerCollection({
 // A hub bundles several collections, so they share one socket per client
 const hub = new ServerCollectionHub({ collections: [todoServer] });
 
-new WebSocketServer({ port: 8080, perMessageDeflate: COLLECTION_DEFLATE }).on(
-  'connection',
-  (socket, request) => {
-    const user = authenticate(request); // your own logic
-    const connection = new WebSocketServerConnection(socket, user);
+new WebSocketServer({
+  port: 8080,
+  perMessageDeflate: COLLECTION_DEFLATE,
+  // Nothing a client sends is larger - and `ws` would otherwise buffer up to 100 MiB per message
+  maxPayload: 1_000_000,
+  // Browsers send cookies with WebSocket requests of any page. Only accept your own.
+  verifyClient: ({ origin }) => origin === 'https://app.example.com',
+}).on('connection', (socket, request) => {
+  const user = authenticate(request); // your own logic
+  const connection = new WebSocketServerConnection(socket, user);
 
-    if (!user) {
-      // Tells the client to stop reconnecting until it calls retry()
-      connection.close(CLOSE_UNAUTHORIZED, 'Not signed in');
-      return;
-    }
+  if (!user) {
+    // Tells the client to stop reconnecting until it calls retry()
+    connection.close(CLOSE_UNAUTHORIZED, 'Not signed in');
+    return;
+  }
 
-    hub.connect(connection);
-  },
-);
+  hub.connect(connection);
+});
 ```
 
 With a single collection you can skip the hub and call `todoServer.connect(connection)` directly.
 
 **Compress.** Messages are JSON with a lot of repetition. `perMessageDeflate` (supported by all browsers) shrinks an initial sync of 500 items from 448 kB to 24 kB in the benchmark (`test/collection/websocket.test.ts`). `COLLECTION_DEFLATE` holds settings that suit collections: messages under 1 kB are sent as they are, and a smaller compression window than the default keeps the memory per connection down. Pass `true` for the defaults of `ws`, or your own settings. Compression runs in the background, so the server sends the initial sync in chunks of about 32 kB and only produces the next one when the socket has taken the last one (`chunkBytes`). Without that, a large initial sync is buffered in full while it is compressed - in the benchmark, six cold loads of 5 MB each raised the server's memory (RSS) from 78 to 104 MiB with compression; with it, they stay at 78 MiB.
+
+**Secure the socket.** Three things are yours to do, because they happen before a collection sees a message:
+
+- **Check the origin** if you authenticate with cookies. Browsers attach them to WebSocket requests from any page, so without the check another site could open a connection as the signed-in user (`verifyClient` above; not needed for tokens that the page has to send itself).
+- **Limit the message size** in the WebSocket server (`maxPayload`). `WebSocketServerConnection` closes the connection on messages over `maxMessageSize`, but by then `ws` has already received and inflated them.
+- **Authenticate before `hub.connect`.** A connection that is not connected to a hub or collection can't ask for anything.
+
+`WebSocketServerConnection` takes care of the rest: a frame that violates the protocol closes that connection, and so does a client that does not read what it is sent - once more than `maxBufferedSize` (default: 32,000,000 characters) waits for it.
 
 **Refuse with a close code, not an HTTP status.** Browsers don't tell a page why a WebSocket upgrade failed, so a 401 looks just like being offline and the client would retry forever. Accept the socket and close it with `CLOSE_UNAUTHORIZED` (4401) or `CLOSE_FORBIDDEN` (4403) instead. The same works later, for example when the session expires (see [Sessions](#sessions)).
 
@@ -122,7 +134,7 @@ const connection = new WebSocketClientConnection({ url: 'ws://localhost:8080' })
 export const todoClient = createClientCollection({ collection: todos, connection });
 ```
 
-The connection reconnects on its own, with an increasing delay (`reconnectDelay`, `maxReconnectDelay`). Without `url` it connects to the current origin, plus `path` if given (`{ path: '/sync' }`). Several client collections can share one connection.
+The connection reconnects on its own, with an increasing delay (`reconnectDelay`, `maxReconnectDelay`). A quarter of the delay is left to chance (`reconnectJitter`), so the clients of a restarted server don't all come back in the same moment. Without `url` it connects to the current origin, plus `path` if given (`{ path: '/sync' }`). Several client collections can share one connection.
 
 If the server closes the connection with one of the codes in `stopOnCodes` (default: 4401 and 4403), the connection does not try again by itself. `connection.lastClose` tells how the last connection ended (`{ code, reason, stopped }`), `connection.onClose(listener)` reports every end. After the user has signed in again, call `connection.retry()`.
 
@@ -539,9 +551,13 @@ export const todos = createCollection({
 
 The user is whatever you pass to the connection: `new WebSocketServerConnection(socket, user)`.
 
-**Reading.** `authorizeRead` returns a filter for the user. Users only ever get items that match it, whatever they ask for - including live changes. If a todo is handed over to somebody else, it disappears for the previous owner and appears for the new one. The function may also return `true` to allow everything and `false` to allow nothing for that user. Instead of a function, `'allow-all'` (the default) and `'disallow-all'` set the rule for everybody.
+**Reading.** `authorizeRead` returns a filter for the user. Users only ever get items that match it, whatever they ask for - including live changes. If a todo is handed over to somebody else, it disappears for the previous owner and appears for the new one. The function may also return `true` to allow everything and `false` to allow nothing for that user. Instead of a function, `'allow-all'` (the default) and `'disallow-all'` set the rule for everybody. The function has to answer right away: it runs wherever the rule is needed, so look up what it needs when the connection is made and keep it with the user. Anything but a filter or a boolean - a promise, for example - allows nothing.
 
-**Writing.** The default is `'disallow-all'`: clients can not write at all. A function decides per write. It gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `'allow-all'` lets every client write everything.
+**Writing.** The default is `'disallow-all'`: clients can not write at all. A function decides per write. It gets the stored item (`oldItem`, `null` when creating) and the new one (`newItem`, `null` when deleting). `'allow-all'` lets every client write everything. Only `true` allows a write. The function may return a promise, e.g. to look something up - but the writes of a collection are processed one after another, so everybody waits for it.
+
+The check and the write belong together: an item is only written if it is still the one that the rule has seen. If somebody else has changed it in between - another server, another application - the rule is asked again for the new state.
+
+**What users can't read, they can't probe.** To a user, an item that they may not read looks like one that does not exist: asking for it by id gets the same answer, and so does trying to change or delete it (unless the write rule allows it, of course). Error messages about an item's content only go to users who may read it.
 
 ### When rights change
 
@@ -680,9 +696,9 @@ export const accountsWithSecret = createProjection(accounts, {
 
 `project` runs for each connection separately, and queries of different connections don't share any work. Use it where the schema alone is not enough.
 
-**Rules and filters.** `authorizeRead` and `authorizeWrite` of a projection see the stored items, so they can use hidden fields. The rules of the base collection don't apply to projections. A filter has to pass the `filter` schemas of the projection and of the base collection. Queries have to match the stored item _and_ what the client gets to see. So a client can't find out about hidden values by filtering for them.
+**Rules and filters.** `authorizeRead` and `authorizeWrite` of a projection see the stored items, so they can use hidden fields. The rules of the base collection don't apply to projections. A filter has to pass the `filter` schemas of the projection and of the base collection. It is then applied to what the client gets to see - and to nothing else: to the stored items, only `authorizeRead` is applied. So a client can't find out about hidden values by filtering for them, whatever operators it combines. The price: the database can't narrow a projection's query down beyond `authorizeRead`, so the server goes through all items that the user may read. Keep that set small for large collections, or query the base collection where nothing needs to be hidden.
 
-**Writing.** Whatever a client writes is parsed with the projection's `schema` first. Only what fits gets through. Use a schema that drops unknown fields, like zod objects do by default, but not with `.passthrough()`. Then `merge(item, projection, user)` builds the stored item: `item` is the stored one, or `null` when creating. The default is a shallow `{ ...item, ...projection }`. Write `merge` yourself for nested objects and for new items, because the default can't fill in hidden fields. The result is validated with the base collection's schema and checked with `authorizeWrite`.
+**Writing.** Whatever a client writes is parsed with the projection's `schema` first. Only what fits gets through. Use a schema that drops unknown fields, like zod objects do by default, but not with `.passthrough()`. Then `merge(item, projection, user)` builds the stored item: `item` is the stored one, or `null` when creating. The default replaces what the client sees of the item with what it has sent and keeps the rest - for top-level fields. Write `merge` yourself for nested objects and for new items, because the default can't fill in hidden fields. The result is validated with the base collection's schema and checked with `authorizeWrite`.
 
 - `update` applies the changes to what the client sees of the stored item, then merges.
 - `put` replaces the visible fields and keeps the hidden ones.
@@ -836,6 +852,14 @@ async function signOut() {
 }
 ```
 
+Not every session ends with a sign-out - it may expire, or the tab is simply closed. So tell each client whose data it holds:
+
+```ts
+createClientCollection({ collection: todos, connection, storage, storageUser: user.id });
+```
+
+If the storage holds the data of somebody else - or data that was stored without `storageUser` - the client clears it before using anything of it. The next user neither sees the previous user's items, nor are the previous user's unsent changes (`persistPending`) sent in their name. Alternatively, give each user their own `storageKey`: then the data of several users stays on the device side by side.
+
 To remove the IndexedDB database itself, `await storage.destroy()` deletes it and closes the connections of other tabs. Using the storage again creates a new, empty database, so dispose or clear the clients that use it first.
 
 ## Staying consistent
@@ -926,6 +950,8 @@ Documents are your items, unchanged, plus a version field (`_v`). The id of an i
 Things to know:
 
 - **Set a `filter` schema.** Without it, clients can filter on every field that is stored in a document - also on fields that your item schema would never send to them. See [Filter validation](#filter-validation).
+- **Documents are sent as they are stored.** The schema validates what is written through the server, not what is read. If other applications add fields to the documents, clients receive them (and their schema drops them). To keep fields from clients, use a [projection](#projections). `_deleted` is reserved: the store uses it while a document is being deleted and removes it from items.
+- **Indexes.** Besides the indexes for your queries: the initial sync reads in the order of the version field, and revalidation only needs ids and versions. A compound index of the fields you filter by plus `_v` (e.g. `{ userId: 1, _v: 1 }`) serves both from the index alone. Without it, a selective query either walks the `_v` index or sorts in memory.
 - **Writes are serialized per collection.** Each write is a small transaction that takes the next sequence number, so the order of versions is the order of changes. That costs write throughput on collections with very many concurrent writers - use `putMany` for bulk writes. Writes that change nothing don't take a sequence number and write nothing.
 - **Pre- and post-images are required** (`changeStreamPreAndPostImages`). They are how a server learns what a document looked like before somebody else changed it - which tells whose queries it has left. The store enables them itself if the database user is allowed to (`collMod`, e.g. the `dbAdmin` role). Otherwise prepare the collection once, or the store refuses to start:
 
@@ -968,16 +994,22 @@ new ServerCollection({ collection, store, ...options });
 
 ### Limits
 
-Servers don't trust clients. Anything that is not a valid message ends the connection. On top of that, these limits apply per connection:
+Servers don't trust clients. A message that a collection can't make sense of - an unknown operation, something that is not an id where an id belongs, an invalid encoding - ends the connection. (A WebSocket frame that is not JSON, or that is meant for a collection the server does not serve, is ignored.) On top of that, these limits apply per connection and collection:
 
-| `limits.`               | Default    | When exceeded                               |
-| ----------------------- | ---------- | ------------------------------------------- |
-| `maxSubscriptions`      | `100`      | further queries fail with an error          |
-| `maxFilterConditions`   | `100`      | the query fails with an error               |
-| `maxFilterValues`       | `1000`     | (`$in`, `$nin`) the query fails             |
-| `maxMutationsPerSecond` | `100`      | further changes are rejected with `'error'` |
-| `maxPullIds`            | `10_000`   | the request is refused                      |
-| `maxQueryItems`         | `Infinity` | the query fails with an error               |
+| `limits.`               | Default    | When exceeded                                                                                          |
+| ----------------------- | ---------- | ------------------------------------------------------------------------------------------------------ |
+| `maxSubscriptions`      | `100`      | further queries fail with an error                                                                     |
+| `maxFilterConditions`   | `100`      | the query fails with an error                                                                          |
+| `maxFilterValues`       | `1000`     | (`$in`, `$nin`) the query fails                                                                        |
+| `maxMutationsPerSecond` | `100`      | further changes are rejected with `'error'`                                                            |
+| `maxPullIds`            | `10_000`   | the request is refused                                                                                 |
+| `maxQueryItems`         | `Infinity` | the query fails with an error                                                                          |
+| `maxRequestsPerSecond`  | `1000`     | (everything but changes) the connection is closed                                                      |
+| `maxQueuedMessages`     | `10_000`   | (waiting to be processed) the connection is closed                                                     |
+| `maxConcurrentSyncs`    | `4`        | further initial syncs wait for their turn                                                              |
+| `maxClients`            | `100`      | (tabs or earlier sessions sending changes through one connection) changes of further ones are rejected |
+
+`maxQueryItems` is unlimited by default: set it if clients could ask for more than you want to send.
 
 ```ts
 new ServerCollection({
@@ -987,7 +1019,7 @@ new ServerCollection({
 });
 ```
 
-`WebSocketServerConnection` closes the connection on messages larger than `maxMessageSize` (default: 1,000,000 characters): `new WebSocketServerConnection(socket, user, { maxMessageSize })`.
+`WebSocketServerConnection` closes the connection on messages larger than `maxMessageSize` (default: 1,000,000 characters), and when more than `maxBufferedSize` (default: 32,000,000 characters) waits to be sent because the client does not read: `new WebSocketServerConnection(socket, user, { maxMessageSize, maxBufferedSize })`. See [Secure the socket](#start-a-server) for what to set on the WebSocket server itself.
 
 ## Custom transports
 

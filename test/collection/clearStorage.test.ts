@@ -102,7 +102,9 @@ describe('storageUser', () => {
     expect(first.client.items).toHaveLength(3);
 
     first.link.disconnect();
-    void first.client.put(createEmail(9, { subject: 'Written by the first user' })).catch(() => undefined);
+    void first.client
+      .put(createEmail(9, { subject: 'Written by the first user' }))
+      .catch(() => undefined);
     await settle(40);
     await first.client.flushStorage();
     first.client.dispose();
@@ -168,4 +170,3 @@ describe('storageUser', () => {
     expect(second.client.items).toEqual([]);
   });
 });
-
