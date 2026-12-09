@@ -24,6 +24,11 @@ export interface WebSocketClientConnectionOptions {
   reconnectDelay?: number;
   /** @default 30_000 */
   maxReconnectDelay?: number;
+  /** Share of the delay that is left to chance: With 0.25, a client waits between 75% and 100% of the delay.
+   * Keeps clients that have lost their connection at the same time - e.g. because the server was restarted - from coming back all at once.
+   * @default 0.25
+   */
+  reconnectJitter?: number;
   /** Custom WebSocket implementation, e.g. for older Node.js versions. */
   WebSocket?: typeof WebSocket;
 }
@@ -81,9 +86,13 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
         // Trying again would not help. Whoever can fix it (e.g. by signing in) calls retry().
         this.setConnected(false, { status: 'stopped', attempt: ++this.attempts, lastClose });
       } else {
-        const delay = Math.min(
-          (this.options.reconnectDelay ?? 1000) * 2 ** this.attempts++,
-          this.options.maxReconnectDelay ?? 30_000,
+        const jitter = Math.min(1, Math.max(0, this.options.reconnectJitter ?? 0.25));
+        const delay = Math.round(
+          Math.min(
+            (this.options.reconnectDelay ?? 1000) * 2 ** this.attempts++,
+            this.options.maxReconnectDelay ?? 30_000,
+          ) *
+            (1 - jitter * Math.random()),
         );
         this.setConnected(false, this.waitingState(Date.now() + delay));
 
@@ -107,12 +116,19 @@ export class WebSocketClientConnection extends ClientConnection implements Dispo
         return;
       }
 
-      const [domain, messages] = JSON.parse(String(event.data)) as [
-        domain: string,
-        messages: CollectionDownMessage[],
-      ];
+      let parsed: unknown;
 
-      this.receive(domain, messages);
+      try {
+        parsed = JSON.parse(String(event.data));
+      } catch {
+        // Nothing that our server would send. What was lost is made up for after connecting again.
+        ws.close();
+        return;
+      }
+
+      if (Array.isArray(parsed) && typeof parsed[0] === 'string' && Array.isArray(parsed[1])) {
+        this.receive(parsed[0], parsed[1] as CollectionDownMessage[]);
+      }
     });
   }
 

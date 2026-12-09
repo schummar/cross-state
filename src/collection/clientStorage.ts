@@ -30,6 +30,8 @@ export interface StoredQuery {
 export interface StoredMeta {
   /** The epoch that the versions of all stored items belong to */
   epoch?: string;
+  /** Who the stored data belongs to - see the `storageUser` option of the client */
+  user?: string;
   queries: StoredQuery[];
 }
 

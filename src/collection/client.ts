@@ -76,9 +76,16 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
   collection: TCollection;
   connection: ClientConnection;
   /** If set, items, sync positions and pending mutations survive reloads - and the collection can be used offline.
-   * Data of different users has to be kept apart, e.g. by using a `storageKey` per user.
+   * Data of different users has to be kept apart: Set `storageUser`, or use a `storageKey` per user.
    */
   storage?: ClientStorageBackend;
+  /**
+   * Identifies the user that the stored data belongs to, e.g. their id. If the storage holds the data of somebody else - or of nobody in particular -
+   * it is cleared before it is used: The new user does not get to see the items of the previous one, and changes that the previous user
+   * has not sent yet (`persistPending`) are not sent in the name of the new one.
+   * Without it, that is up to you: call `clearStorage()` when the user signs out.
+   */
+  storageUser?: string;
   /**
    * Coordinates several clients that share a storage - usually the tabs of a browser. Only one of them writes to the storage at a time.
    * The others work normally, but nothing they do is persisted until they take over, which happens when the writing client is gone.
@@ -448,20 +455,30 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           });
       }
 
-      const state = this.storage.load();
+      const { storage } = this;
 
-      if (isPromise(state)) {
-        this.ready = state.then(
-          (state) => this.load(state),
-          (error) => {
-            console.error(`[${collection.domain}] Failed to load persisted state:`, error);
-            this.load({ mutations: [], meta: null });
-          },
-        );
-      } else {
+      const start = (state: StoredState): void | Promise<void> => {
+        if (this.isForeign(state)) {
+          // Somebody else's data. Nothing of it is used - also not by clients in other tabs.
+          this.clearChannel?.postMessage({ clear: this.clientId });
+          return storage.clearAll().then(() => this.load({ mutations: [], meta: null }));
+        }
+
         this.load(state);
-        this.ready = Promise.resolve();
-      }
+      };
+
+      const state = this.storage.load();
+      const started = isPromise(state) ? state.then(start) : start(state);
+
+      this.ready = isPromise(started)
+        ? started.catch((error) => {
+            console.error(`[${collection.domain}] Failed to load persisted state:`, error);
+
+            if (!this.loaded) {
+              this.load({ mutations: [], meta: null });
+            }
+          })
+        : Promise.resolve();
     } else {
       this.loaded = true;
       this.ready = Promise.resolve();
@@ -2192,6 +2209,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.storage?.setMeta((): StoredMeta => {
       return {
         epoch: this.epoch,
+        user: this.options.storageUser,
         queries: Array.from(this.queries.values())
           .filter((collQuery) => collQuery.cursor !== null)
           .map((collQuery) => ({
@@ -2201,6 +2219,17 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           })),
       };
     });
+  }
+
+  /** Whether what the storage holds belongs to another user than the one this client is for - see `storageUser` */
+  protected isForeign(state: StoredState): boolean {
+    const { storageUser } = this.options;
+
+    return (
+      storageUser !== undefined &&
+      (state.meta !== null || state.mutations.length > 0) &&
+      state.meta?.user !== storageUser
+    );
   }
 
   /**
@@ -2224,6 +2253,11 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     const merge = (state: StoredState): void | Promise<void> => {
       if (this.disposed) {
         return;
+      }
+
+      if (this.isForeign(state)) {
+        // The client that was in charge before belonged to somebody else. Nothing of what it has left is used.
+        return storage.clearAll().then(() => merge({ mutations: [], meta: null }));
       }
 
       storage.writable = true;

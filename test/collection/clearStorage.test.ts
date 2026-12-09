@@ -85,3 +85,87 @@ describe('destroying an IndexedDB storage', () => {
     expect(await storage.getItem('a')).toBe(null);
   });
 });
+
+describe('storageUser', () => {
+  test.each([
+    ['sync storage', undefined],
+    ['async storage', 1],
+  ])('%s: the next user does not get what the previous one has left', async (_name, delay) => {
+    const { createPeer, store } = setup();
+    const storage = new TestStorage(delay);
+    const options = { storage, persistPending: true, locks: false as const };
+
+    // The first user works offline for a while and leaves without signing out properly
+    const first = createPeer(undefined, { ...options, storageUser: 'user-1' });
+    using _1 = first.client.getQuery({}).subscribe(() => undefined);
+    await settle(40);
+    expect(first.client.items).toHaveLength(3);
+
+    first.link.disconnect();
+    void first.client.put(createEmail(9, { subject: 'Written by the first user' })).catch(() => undefined);
+    await settle(40);
+    await first.client.flushStorage();
+    first.client.dispose();
+    expect(Array.from(storage.items.keys()).some((key) => key.includes('out:'))).toBe(true);
+
+    // The server is not reachable, so all there is to show is what the storage has
+    const second = createPeer(undefined, { ...options, storageUser: 'user-2' });
+    second.link.disconnect();
+    const query = second.client.getQuery({});
+    using _2 = query.subscribe(() => undefined);
+    await settle(40);
+
+    expect(second.client.items).toEqual([]);
+    expect(second.client.pending).toEqual([]);
+
+    second.link.connect();
+    await settle(40);
+
+    expect(store.get('9')).toBeNull();
+    expect(second.client.items).toHaveLength(3);
+  });
+
+  test('the same user gets their data back', async () => {
+    const { createPeer, store } = setup();
+    const storage = new TestStorage();
+    const options = { storage, persistPending: true, locks: false as const, storageUser: 'user-1' };
+
+    const first = createPeer(undefined, options);
+    using _1 = first.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    first.link.disconnect();
+    void first.client.put(createEmail(9)).catch(() => undefined);
+    await settle();
+    await first.client.flushStorage();
+    first.client.dispose();
+
+    const second = createPeer(undefined, options);
+    second.link.disconnect();
+    using _2 = second.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    expect(second.client.items).toHaveLength(4);
+
+    second.link.connect();
+    await settle();
+    expect(store.get('9')).not.toBeNull();
+  });
+
+  test('data that was stored without a user is not trusted either', async () => {
+    const { createPeer } = setup();
+    const storage = new TestStorage();
+
+    const first = createPeer(undefined, { storage, locks: false });
+    using _1 = first.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+    await first.client.flushStorage();
+    first.client.dispose();
+
+    const second = createPeer(undefined, { storage, locks: false, storageUser: 'user-2' });
+    second.link.disconnect();
+    using _2 = second.client.getQuery({}).subscribe(() => undefined);
+    await settle();
+
+    expect(second.client.items).toEqual([]);
+  });
+});
+
