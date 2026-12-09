@@ -1,3 +1,4 @@
+import { frameToJson } from '@collection/codec';
 import {
   ServerConnection,
   type CollectionDownMessage,
@@ -90,7 +91,8 @@ export class WebSocketServerConnection<TUser = unknown> extends ServerConnection
       return;
     }
 
-    const data = JSON.stringify([domain, messages]);
+    // A change that goes to many connections is only serialized once
+    const data = frameToJson(domain, messages);
     const size = this.ws.send.length < 2 ? 0 : data.length;
 
     if (this.buffered + size > (this.options.maxBufferedSize ?? 32_000_000) && this.buffered > 0) {

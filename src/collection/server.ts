@@ -8,7 +8,7 @@ import {
   toChangeOps,
   type ChangesInput,
 } from '@collection/changes';
-import { decodeMessages, encodeMessages } from '@collection/codec';
+import { decodeMessages, encodeMessages, messageToJson } from '@collection/codec';
 import type { Collection, Projection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
 import {
@@ -2788,7 +2788,8 @@ export class ServerCollection<TCollection extends Collection> {
       ['patch', change.id, ops, change.new!.v, change.old!.v],
     ]);
 
-    return JSON.stringify(patch).length < JSON.stringify(encodedUpdate).length ? patch : undefined;
+    // Both are serialized for sending anyway - and that is kept
+    return messageToJson(patch).length < messageToJson(encodedUpdate).length ? patch : undefined;
   }
 
   protected sendChange(

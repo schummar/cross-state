@@ -1246,10 +1246,10 @@ describe('changes of several clients at the same time', () => {
     let release!: () => void;
     const busy = new Promise<void>((resolve) => (release = resolve));
     const put = store.put.bind(store);
-    vi.spyOn(store, 'put').mockImplementationOnce(async (...args) => {
+    vi.spyOn(store, 'put').mockImplementationOnce((async (...args: Parameters<typeof put>) => {
       await busy;
       return put(...args);
-    });
+    }) as any);
     const first = peers[0]!.client.put(createEmail(100));
     await settle();
 

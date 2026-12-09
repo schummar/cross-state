@@ -33,6 +33,8 @@ export class Changelog<TItem = unknown> {
   protected entries: (LogEntry<TItem> | undefined)[] = [];
   protected head = 0;
   protected bytes = 0;
+  /** The items of the kept changes, with their size and how many changes hold them */
+  protected held: WeakMap<object, { size: number; count: number }> = new WeakMap();
   /** Changes that arrived early. Waiting for the gap before them to be filled. */
   protected pending: Map<number, Change<TItem>> = new Map();
 
@@ -109,13 +111,10 @@ export class Changelog<TItem = unknown> {
     }
 
     // the entry itself, plus the { item, v } wrappers of both sides
-    const size =
-      64 +
-      estimateHeapSize(change.id) +
-      (change.new ? 40 + estimateHeapSize(change.new.item) : 0) +
-      (change.old ? 40 + estimateHeapSize(change.old.item) : 0);
+    const size = 64 + estimateHeapSize(change.id) + (change.new ? 40 : 0) + (change.old ? 40 : 0);
+    const items = this.retain(change.new?.item) + this.retain(change.old?.item);
 
-    if (size > this.maxBytes) {
+    if (size + items > this.maxBytes) {
       // Can't be kept. Neither can anything before it, since the log has to be gapless.
       this.clear();
       return;
@@ -125,7 +124,10 @@ export class Changelog<TItem = unknown> {
     this.bytes += size;
 
     while (this.length > this.size || this.bytes > this.maxBytes) {
-      this.bytes -= this.entries[this.head]!.size;
+      const dropped = this.entries[this.head]!;
+      this.bytes -= dropped.size;
+      this.release(dropped.new?.item);
+      this.release(dropped.old?.item);
       this.entries[this.head++] = undefined;
     }
 
@@ -136,14 +138,60 @@ export class Changelog<TItem = unknown> {
     }
   }
 
+  /**
+   * An item is part of the log now. The state of an item after one change is usually the very same object as its state before the next one:
+   * It takes its memory once, so it is counted once - and measured once.
+   * @returns the size of the item
+   */
+  protected retain(item: unknown): number {
+    if (typeof item !== 'object' || item === null) {
+      return 0;
+    }
+
+    let held = this.held.get(item);
+
+    if (!held) {
+      held = { size: estimateHeapSize(item), count: 0 };
+      this.held.set(item, held);
+    }
+
+    if (held.count++ === 0) {
+      this.bytes += held.size;
+    }
+
+    return held.size;
+  }
+
+  protected release(item: unknown): void {
+    if (typeof item !== 'object' || item === null) {
+      return;
+    }
+
+    const held = this.held.get(item);
+
+    if (held && --held.count === 0) {
+      this.bytes -= held.size;
+      this.held.delete(item);
+    }
+  }
+
   protected clear(): void {
     this.entries = [];
     this.head = 0;
     this.bytes = 0;
+    this.held = new WeakMap();
   }
 
   /** Give up waiting for missing changes: Drop everything and continue after `seq`. */
-  reset(seq: number = Math.max(this.endSeq, ...this.pending.keys())): void {
+  reset(seq?: number): void {
+    if (seq === undefined) {
+      seq = this.endSeq;
+
+      for (const pending of this.pending.keys()) {
+        seq = Math.max(seq, pending);
+      }
+    }
+
     this.clear();
     this.pending.clear();
     this.endSeq = seq;

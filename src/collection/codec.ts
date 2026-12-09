@@ -209,3 +209,35 @@ export function encodeToString(value: unknown): string {
 export function decodeFromString(value: string): unknown {
   return decode(JSON.parse(value));
 }
+
+const serialized = new WeakMap<object, string>();
+
+/**
+ * The JSON of an encoded message. Kept per message object: A change that goes to many connections is the same object for all of them,
+ * so it is serialized once - not once per connection.
+ */
+export function messageToJson(message: unknown): string {
+  if (typeof message !== 'object' || message === null) {
+    return JSON.stringify(message);
+  }
+
+  let json = serialized.get(message);
+
+  if (json === undefined) {
+    json = JSON.stringify(message);
+    serialized.set(message, json);
+  }
+
+  return json;
+}
+
+/** `JSON.stringify([domain, messages])` - with the messages serialized by `messageToJson` */
+export function frameToJson(domain: string, messages: readonly unknown[]): string {
+  let json = `[${JSON.stringify(domain)},[`;
+
+  for (let index = 0; index < messages.length; index++) {
+    json += (index > 0 ? ',' : '') + messageToJson(messages[index]);
+  }
+
+  return `${json}]]`;
+}
