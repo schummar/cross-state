@@ -76,9 +76,17 @@ export interface ClientCollectionOptions<TCollection extends Collection> {
   collection: TCollection;
   connection: ClientConnection;
   /** If set, items, sync positions and pending mutations survive reloads - and the collection can be used offline.
-   * Data of different users has to be kept apart, e.g. by using a `storageKey` per user.
+   * Data of different users has to be kept apart: Set `storageUser`, or use a `storageKey` per user.
    */
   storage?: ClientStorageBackend;
+  /**
+   * Identifies the user that the stored data belongs to, e.g. their id. Each user gets their own part of the storage:
+   * The new user does not get to see the items of the previous one, and changes that the previous user has not sent yet (`persistPending`)
+   * are not sent in the name of the new one - also while a tab of the previous user is still open.
+   * What a user has stored stays on the device until it is cleared: call `clearStorage()` when the user signs out.
+   * Without `storageUser`, keeping users apart is up to you.
+   */
+  storageUser?: string;
   /**
    * Coordinates several clients that share a storage - usually the tabs of a browser. Only one of them writes to the storage at a time.
    * The others work normally, but nothing they do is persisted until they take over, which happens when the writing client is gone.
@@ -385,12 +393,15 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     }
 
     if (options.storage) {
-      this.storage = new ClientStorage(
-        options.storage,
-        options.storageKey ?? `cross-state:collection:${collection.domain}:`,
-      );
+      // Each user has their own part of the storage - and with it their own lock and their own way of telling other tabs to clear it.
+      // So a tab that still belongs to the previous user can neither hand its data to the next one, nor write it back.
+      const storageKey =
+        (options.storageKey ?? `cross-state:collection:${collection.domain}:`) +
+        (options.storageUser === undefined
+          ? ''
+          : `user:${encodeURIComponent(options.storageUser)}:`);
 
-      const storageKey = options.storageKey ?? `cross-state:collection:${collection.domain}:`;
+      this.storage = new ClientStorage(options.storage, storageKey);
 
       // Tells other clients of the same storage - in other tabs - that it is being cleared
       const Channel = (globalThis as { BroadcastChannel?: typeof BroadcastChannel })
@@ -448,20 +459,24 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           });
       }
 
-      const state = this.storage.load();
+      const { storage } = this;
 
-      if (isPromise(state)) {
-        this.ready = state.then(
-          (state) => this.load(state),
-          (error) => {
-            console.error(`[${collection.domain}] Failed to load persisted state:`, error);
-            this.load({ mutations: [], meta: null });
-          },
-        );
-      } else {
+      const start = (state: StoredState): void => {
         this.load(state);
-        this.ready = Promise.resolve();
-      }
+      };
+
+      const state = this.storage.load();
+      const started = isPromise(state) ? state.then(start) : start(state);
+
+      this.ready = isPromise(started)
+        ? started.catch((error) => {
+            console.error(`[${collection.domain}] Failed to load persisted state:`, error);
+
+            if (!this.loaded) {
+              this.load({ mutations: [], meta: null });
+            }
+          })
+        : Promise.resolve();
     } else {
       this.loaded = true;
       this.ready = Promise.resolve();
@@ -1075,8 +1090,8 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       }
 
       case 'remove': {
-        const [, id, seq] = message;
-        this.applyRemove(simpleHash(id), seq);
+        const [, id, seq, tombstone] = message;
+        this.applyRemove(simpleHash(id), seq, tombstone ?? seq);
         break;
       }
 

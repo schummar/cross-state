@@ -41,5 +41,9 @@ export function simpleHash(value: unknown): string {
       .join(',')}]`;
   }
 
+  if (typeof value === 'bigint') {
+    return `${value}n`;
+  }
+
   return JSON.stringify(value);
 }

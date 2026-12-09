@@ -56,6 +56,11 @@ let client: MongoClient;
 
 beforeAll(async () => {
   client = (await connect().catch((error) => {
+    if (process.env.CI) {
+      // Nothing is published without these tests
+      throw error;
+    }
+
     console.warn('MongoDB is not available, skipping the MongoDB tests:', String(error));
     return undefined;
   })) as MongoClient;
@@ -284,6 +289,36 @@ describe('MongoStore', () => {
 
     expect(await store.get('7')).toEqual({ item: createEmail(7), v: 0 });
     expect(await collect(store.list({}, null))).toEqual([{ item: createEmail(7), v: 0 }]);
+  });
+});
+
+describe('MongoStore and things that are not ids', () => {
+  test('an id is never taken for an expression', async () => {
+    const { store } = await setup();
+
+    expect(await store.get({ $ne: null } as any)).toBeNull();
+    expect(await store.get({ $regex: '^1' } as any)).toBeNull();
+    expect(await store.delete({ $ne: null } as any)).toBeNull();
+    expect(
+      ids(await collect(store.list({}, null)).then((records) => records.map((r) => r.item))),
+    ).toEqual(['1', '2', '3']);
+  });
+
+  test('getMany returns the items in the order of the ids', async () => {
+    const { store } = await setup();
+
+    const records = await store.getMany(['3', 'missing', '1', '3']);
+
+    expect(records.map((record) => record?.item.id ?? null)).toEqual(['3', null, '1', '3']);
+    expect(records[0]?.v).toBe(3);
+  });
+
+  test('_deleted is reserved', async () => {
+    const { store } = await setup();
+
+    await store.put({ ...createEmail(9), _deleted: true } as any);
+
+    expect((await store.get('9'))?.item).toEqual(createEmail(9));
   });
 });
 

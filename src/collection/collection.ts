@@ -35,15 +35,19 @@ export interface Collection<
    * - 'disallow-all': Nothing can be read.
    * - A function that returns a filter for the user: They only ever get items that match it - in addition to what they ask for.
    *   It may also return true to allow everything and false to allow nothing for that user.
+   *   It has to answer synchronously: Anything else - like a promise - allows nothing.
    */
   authorizeRead?: AuthorizeAll | ((user: TUser) => Filter<TItem> | boolean);
   /**
    * Decides what a user can create, change or delete. Runs on the server only. Writes by the server itself are never checked.
    * - 'disallow-all' (default): Clients can't write anything.
    * - 'allow-all': Clients can write everything.
-   * - A function that decides for each write.
+   * - A function that decides for each write. Only `true` allows it. It may return a promise, e.g. to look something up -
+   *   keep in mind that the writes of a collection are processed one after another, so everyone waits for it.
    */
-  authorizeWrite?: AuthorizeAll | ((change: WriteAuthorization<TItem>, user: TUser) => boolean);
+  authorizeWrite?:
+    | AuthorizeAll
+    | ((change: WriteAuthorization<TItem>, user: TUser) => boolean | Promise<boolean>);
 }
 
 export function createCollection<
@@ -84,7 +88,7 @@ export interface ProjectionOptions<
   /**
    * Turns what a user has written back into a stored item. `item` is the stored item, or null if it is about to be created.
    * `projection` has been parsed with `schema`. The result is validated with the schema of the base collection.
-   * @default (item, projection) => ({ ...item, ...projection }) - a shallow merge
+   * @default The fields that the user can see are replaced by `projection`: a visible field that is left out is removed. Hidden fields stay.
    */
   merge?: (item: BaseItem<TBase> | null, projection: TItem, user: TUser) => BaseItem<TBase>;
   /** Decides what a user can read - as a filter on the stored items. Runs on the server only. @default 'allow-all' */
@@ -92,7 +96,7 @@ export interface ProjectionOptions<
   /** Decides what a user can write - with the stored items before and after the change. Runs on the server only. @default 'disallow-all' */
   authorizeWrite?:
     | AuthorizeAll
-    | ((change: WriteAuthorization<BaseItem<TBase>>, user: TUser) => boolean);
+    | ((change: WriteAuthorization<BaseItem<TBase>>, user: TUser) => boolean | Promise<boolean>);
 }
 
 /** A view of a collection: Clients use it like a collection, the server derives it from the base collection. */

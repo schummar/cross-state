@@ -24,8 +24,22 @@ export function hashToString([hi, lo]: Hash64): string {
   return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
 }
 
+/** Items are never changed in place, so the hash of an item object stays the same. */
+const contentHashes = new WeakMap<object, string>();
+
 export function contentHash(item: unknown): string {
-  return hashToString(hash64(simpleHash(item)));
+  if (typeof item !== 'object' || item === null) {
+    return hashToString(hash64(simpleHash(item)));
+  }
+
+  let result = contentHashes.get(item);
+
+  if (result === undefined) {
+    result = hashToString(hash64(simpleHash(item)));
+    contentHashes.set(item, result);
+  }
+
+  return result;
 }
 
 export interface DigestEntry {

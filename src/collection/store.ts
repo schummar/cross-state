@@ -74,6 +74,11 @@ export interface CollectionStore<TCollection extends Collection> {
 
   get(id: GetIdType<TCollection>): MaybePromise<StoreRecord<TCollection> | null>;
 
+  /** Optional: Several items at once. The result has the order of the ids, with null for items that don't exist. */
+  getMany?(
+    ids: readonly GetIdType<TCollection>[],
+  ): MaybePromise<(StoreRecord<TCollection> | null)[]>;
+
   put(
     item: GetParam<TCollection, 'item'>,
     options?: StoreWriteOptions,

@@ -94,7 +94,7 @@ describe('changelog', () => {
     const log = new Changelog<typeof item>(100, 0, { maxBytes: 5000 });
 
     for (let seq = 1; seq <= 20; seq++) {
-      log.add({ seq, id: 'a', old: null, new: { item, v: seq } });
+      log.add({ seq, id: 'a', old: null, new: { item: { ...item }, v: seq } });
     }
 
     expect(log.byteSize).toBeLessThanOrEqual(5000);
@@ -139,11 +139,47 @@ describe('changelog', () => {
     const log = new Changelog<typeof item>(100, 0, { maxBytes: entrySize * 3 });
 
     for (let seq = 1; seq <= 10; seq++) {
-      log.add({ seq, id: 'a', old: null, new: { item, v: seq } });
+      log.add({ seq, id: 'a', old: null, new: { item: { ...item }, v: seq } });
     }
 
     expect(log.byteSize).toBe(entrySize * 3);
     expect(log.length).toBe(3);
+  });
+
+  test('an item that is the new state of one change and the old state of the next is counted once', () => {
+    const items = Array.from({ length: 11 }, (_, index) => ({
+      id: 'a',
+      text: `${index}`.padEnd(1000),
+    }));
+    const itemSize = estimateHeapSize(items[0]);
+    const overhead = 64 + estimateHeapSize('a') + 80;
+    const log = new Changelog<(typeof items)[number]>(100, 0, { maxBytes: 1_000_000 });
+
+    for (let seq = 1; seq <= 10; seq++) {
+      log.add({
+        seq,
+        id: 'a',
+        old: { item: items[seq - 1]!, v: seq - 1 },
+        new: { item: items[seq]!, v: seq },
+      });
+    }
+
+    // 10 changes hold 11 states - not 20
+    expect(log.byteSize).toBe(10 * overhead + 11 * itemSize);
+
+    // Dropped changes give back what nobody else holds
+    const small = new Changelog<(typeof items)[number]>(2, 0, { maxBytes: 1_000_000 });
+
+    for (let seq = 1; seq <= 10; seq++) {
+      small.add({
+        seq,
+        id: 'a',
+        old: { item: items[seq - 1]!, v: seq - 1 },
+        new: { item: items[seq]!, v: seq },
+      });
+    }
+
+    expect(small.byteSize).toBe(2 * overhead + 3 * itemSize);
   });
 
   test('estimates sizes close to the length of the JSON', () => {

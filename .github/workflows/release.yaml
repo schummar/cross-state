@@ -6,9 +6,8 @@ on:
       - next
       - feature/collection
 
-permissions:
-  id-token: write
-  contents: write
+# Each job asks for what it needs
+permissions: {}
 
 env:
   VOLTA_FEATURE_PNPM: 1
@@ -18,6 +17,9 @@ jobs:
     name: Release
     if: github.ref_name == 'master' || github.ref_name == 'next'
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -52,13 +54,15 @@ jobs:
   # dist-tag `collection`, so `latest` and `next` never move. <base> is package.json's version without
   # its prerelease part; <n> is one more than the highest <base>-collection.* already on npm.
   # No git commit, tag or GitHub release is created.
-  experimental:
-    name: Experimental (collection)
+  #
+  # Two jobs: Installing, testing and building runs code of the dependencies - without any rights.
+  # The job that may publish only takes the finished package and runs none of it.
+  experimental-build:
+    name: Experimental (collection) - build
     if: github.ref_name == 'feature/collection'
     runs-on: ubuntu-latest
-    concurrency:
-      group: experimental-collection
-      cancel-in-progress: false
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -72,8 +76,44 @@ jobs:
       - run: vp run test
       - run: vp run build
 
+      - name: Pack
+        run: |
+          mkdir packed
+          npm pack --ignore-scripts --pack-destination packed
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: packed/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  experimental:
+    name: Experimental (collection)
+    needs: experimental-build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    concurrency:
+      group: experimental-collection
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: packed
+
+      # Trusted publishing needs a recent npm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Unpacks to ./package
+      - run: tar -xzf packed/*.tgz
+
       - name: Compute version
         id: version
+        working-directory: package
         run: |
           base=$(node -p "require('./package.json').version.split('-')[0]")
           prefix="$base-collection."
@@ -90,6 +130,9 @@ jobs:
           echo "Publishing cross-state@$prefix$n (${GITHUB_SHA::7}) under dist-tag collection" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish
+        working-directory: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          npm pkg set version=${{ steps.version.outputs.version }}
+          npm pkg set version="$VERSION"
           npm publish --tag collection --provenance --access public --ignore-scripts

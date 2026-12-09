@@ -53,7 +53,7 @@ export function queue(): Queue {
     }
   };
 
-  return Object.assign(
+  const result = Object.assign(
     <T>(action: Action<T>, ref?: any) => {
       return new Promise<T>((resolve, reject) => {
         q.push({ action, resolve, reject, ref });
@@ -75,13 +75,16 @@ export function queue(): Queue {
         });
       },
 
-      get size() {
-        return q.length;
-      },
+      size: 0,
 
       getRefs() {
         return q.map((item) => item.ref).filter((x) => x !== undefined);
       },
     },
   );
+
+  // Object.assign would copy the value of a getter - which stays 0 forever
+  Object.defineProperty(result, 'size', { get: () => q.length, enumerable: true });
+
+  return result;
 }

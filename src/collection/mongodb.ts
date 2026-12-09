@@ -273,8 +273,23 @@ export class MongoStore<
   async get(id: GetIdType<TCollection>): Promise<StoreRecord<TCollection> | null> {
     await this.init();
 
-    const document = await this.coll.findOne({ _id: id });
+    // `$eq`, so an id is never taken for an expression - whatever it looks like
+    const document = await this.coll.findOne({ _id: { $eq: id } });
     return document ? this.toRecord(document) : null;
+  }
+
+  async getMany(
+    ids: readonly GetIdType<TCollection>[],
+  ): Promise<(StoreRecord<TCollection> | null)[]> {
+    await this.init();
+
+    const records = new Map<string, StoreRecord<TCollection>>();
+
+    for await (const document of this.coll.find({ _id: { $in: ids as any[] } })) {
+      records.set(simpleHash(document._id), this.toRecord(document));
+    }
+
+    return ids.map((id) => records.get(simpleHash(id)) ?? null);
   }
 
   ///////////////////////////////////////////////////////////////////////////////
@@ -339,7 +354,10 @@ export class MongoStore<
 
   protected toDocument(item: GetParam<TCollection, 'item'>, v: number): Document {
     const id = item[this.options.collection.id];
-    return { ...stripUndefined(item), _id: id, [this.versionField]: v };
+    const document: Document = { ...stripUndefined(item), _id: id, [this.versionField]: v };
+    // Reserved: A document with it would be taken for one that is being deleted
+    delete document[DELETED];
+    return document;
   }
 
   async put(
@@ -386,7 +404,7 @@ export class MongoStore<
       const ids = writes.map(idOf);
 
       if (ids.length === 1) {
-        const document = await this.coll.findOne({ _id: ids[0] }, { session });
+        const document = await this.coll.findOne({ _id: { $eq: ids[0] } }, { session });
         if (document) {
           current.set(simpleHash(document._id), this.toRecord(document));
         }
@@ -461,7 +479,7 @@ export class MongoStore<
         if (write.type === 'put') {
           operations.push({
             replaceOne: {
-              filter: { _id: id },
+              filter: { _id: { $eq: id } },
               replacement: this.toDocument(write.item, v),
               upsert: true,
             },
@@ -473,11 +491,11 @@ export class MongoStore<
           operations.push(
             {
               updateOne: {
-                filter: { _id: id },
+                filter: { _id: { $eq: id } },
                 update: { $set: { [this.versionField]: v, [DELETED]: true } },
               },
             },
-            { deleteOne: { filter: { _id: id } } },
+            { deleteOne: { filter: { _id: { $eq: id } } } },
           );
           results[index] = { seq: v, id, old: oldRecord, new: null };
           versions.delete(key);
@@ -677,7 +695,7 @@ export class MongoStore<
       const seq = await takeSeq();
       const result = await this.coll.updateOne(
         {
-          _id: id as any,
+          _id: { $eq: id as any },
           [this.versionField]: typeof observed === 'number' ? observed : { $exists: false },
         },
         { $set: { [this.versionField]: seq } },

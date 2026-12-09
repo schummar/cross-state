@@ -62,8 +62,12 @@ export type CollectionDownMessage =
   | [op: 'update', item: unknown, v: number]
   /** Only what has changed: Applies to the item in version `baseV` and results in version `v`. Sent instead of `update` when it is smaller. */
   | [op: 'patch', id: unknown, ops: ChangeOp[], v: number, baseV: number]
-  /** The item was deleted or does not match any of the connection's queries anymore. */
-  | [op: 'remove', id: unknown, seq: number]
+  /**
+   * The item was deleted or does not match any of the connection's queries anymore.
+   * States of the item that are older than `tombstone` are ignored from now on.
+   * @default tombstone = seq
+   */
+  | [op: 'remove', id: unknown, seq: number, tombstone?: number]
   /** The server has sent everything it knows for the query. If a digest is present, the client has to compare it with its local state. */
   | [op: 'init', key: string, cursor: Cursor, digest: Digest | null]
   /** Response to `reconcile`: The server's entries of all buckets whose hashes did not match. */

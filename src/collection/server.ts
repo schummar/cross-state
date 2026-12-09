@@ -8,7 +8,7 @@ import {
   toChangeOps,
   type ChangesInput,
 } from '@collection/changes';
-import { decodeMessages, encodeMessages } from '@collection/codec';
+import { decodeMessages, encodeMessages, messageToJson } from '@collection/codec';
 import type { Collection, Projection } from '@collection/collection';
 import type { ServerConnection } from '@collection/connection';
 import {
@@ -20,6 +20,7 @@ import {
   type DigestEntry,
 } from '@collection/digest';
 import { andFilters, matchesUntyped, validateFilter, type FilterInput } from '@collection/filter';
+import { isValidId } from '@collection/id';
 import type {
   CollectionDownMessage,
   CollectionUpMessage,
@@ -37,6 +38,7 @@ import {
   stripUndefined,
   type CollectionStore,
   type StoreChange,
+  type StoreConflict,
   type StoreRecord,
   type StoreWrite,
   type StoreWriteResult,
@@ -46,6 +48,7 @@ import type { DisposableCancel } from '@core/commonTypes';
 import disposable from '@lib/disposable';
 import { deepEqual } from '@lib/equals';
 import { simpleHash } from '@lib/hash';
+import { isPlainObject } from '@lib/helpers';
 import isPromise from '@lib/isPromise';
 import { queue, type Queue } from '@lib/queue';
 
@@ -138,6 +141,22 @@ export interface ServerLimits {
    * @default Infinity
    */
   maxQueryItems?: number;
+  /** Requests other than changes - queries, revalidation, asking for items - a connection may send per second. A connection that sends more is closed.
+   * @default 1000
+   */
+  maxRequestsPerSecond?: number;
+  /** Messages of a connection that may wait to be processed. A connection that sends faster than the server can work is closed at that point.
+   * @default 10_000
+   */
+  maxQueuedMessages?: number;
+  /** Queries of a connection whose initial sync runs at the same time. Further ones wait for their turn.
+   * @default 4
+   */
+  maxConcurrentSyncs?: number;
+  /** Clients - e.g. tabs that share the connection, or earlier sessions with changes that are still to be sent - a connection may send changes for.
+   * @default 100
+   */
+  maxClients?: number;
 }
 
 const DEFAULT_LIMITS: Required<ServerLimits> = {
@@ -147,7 +166,14 @@ const DEFAULT_LIMITS: Required<ServerLimits> = {
   maxMutationsPerSecond: 100,
   maxPullIds: 10_000,
   maxQueryItems: Infinity,
+  maxRequestsPerSecond: 1000,
+  maxQueuedMessages: 10_000,
+  maxConcurrentSyncs: 4,
+  maxClients: 100,
 };
+
+/** Longer client ids are nothing that our client would send */
+const MAX_CLIENT_ID_LENGTH = 128;
 
 /** Counts what makes a filter expensive: its conditions and the longest list of values. */
 function measureFilter(filter: unknown): { conditions: number; values: number } {
@@ -179,6 +205,7 @@ const isMutationId = (value: unknown): boolean =>
   Array.isArray(value) &&
   value.length === 2 &&
   typeof value[0] === 'string' &&
+  value[0].length <= MAX_CLIENT_ID_LENGTH &&
   Number.isSafeInteger(value[1]);
 
 const isVersion = (value: unknown): boolean => value === null || Number.isSafeInteger(value);
@@ -208,15 +235,22 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
       return typeof a === 'string' && Array.isArray(b) && b.every((x) => typeof x === 'string');
 
     case 'pull':
-      return typeof a === 'string' && Array.isArray(b);
+      return typeof a === 'string' && Array.isArray(b) && b.every((id) => isValidId(id));
 
     case 'fetch':
-      return Array.isArray(a);
+      return Array.isArray(a) && a.every((id) => isValidId(id));
 
     case 'put':
-    case 'delete':
       return (
         isMutationId(a) && isVersion(c) && (d === undefined || d === null || typeof d === 'boolean')
+      );
+
+    case 'delete':
+      return (
+        isMutationId(a) &&
+        isValidId(b) &&
+        isVersion(c) &&
+        (d === undefined || d === null || typeof d === 'boolean')
       );
 
     case 'update':
@@ -224,6 +258,7 @@ function isValidMessage(message: unknown): message is CollectionUpMessage {
         isMutationId(a) &&
         typeof b === 'object' &&
         b !== null &&
+        isValidId((b as { id?: unknown }).id) &&
         isChangeOps((b as { ops?: unknown }).ops) &&
         isVersion(c) &&
         (d === undefined || d === null || typeof d === 'boolean')
@@ -259,6 +294,16 @@ interface ConnectionState<TCollection extends Collection> {
   /** For the rate limit: The second that is currently counted, and the changes within it */
   mutationWindow: number;
   mutationCount: number;
+  /** Changes that have been received, but not answered yet */
+  openMutations: number;
+  /** The same for everything else a client can ask for */
+  requestWindow: number;
+  requestCount: number;
+  /** Clients that have sent changes through this connection */
+  clients: Set<string>;
+  /** Initial syncs that are running, and those that wait for their turn */
+  syncs: number;
+  syncWaiters: (() => void)[];
   /** Changes that are about to be sent. Changes that happen at the same time - like those of a batch - go out in one message. */
   outgoing: CollectionDownMessage[];
 }
@@ -287,12 +332,49 @@ type KeyedEntry<TCollection extends Collection> = DigestEntry & { id: GetIdType<
 
 const MAX_TRACKED_CLIENTS = 10_000;
 
+/** How often a write is done again, because somebody else has written the item in the meantime */
+const MAX_WRITE_ATTEMPTS = 5;
+
+const NOT_FOUND = 'The item does not exist';
+
 /** What all servers of a collection and its projections share */
 interface ServerCore<TCollection extends Collection> {
   isReady: boolean;
   epoch: string;
   log: Changelog<GetParam<TCollection, 'item'>>;
+  /** Changes of clients that wait to be written - of the collection and its projections */
+  jobs: MutationJob[];
+  /** Whether somebody is on their way to write them */
+  draining: boolean;
 }
+
+type MutationMessage = CollectionUpMessage & { 0: 'put' | 'update' | 'delete' };
+
+interface MutationJob {
+  /** The server of the collection or projection that the change was sent to */
+  server: ServerCollection<any>;
+  connection: ServerConnection<any>;
+  state: ConnectionState<any>;
+  message: MutationMessage;
+  done: () => void;
+}
+
+/** A change of a client on its way to the store */
+interface MutationDraft {
+  op: MutationMessage[0];
+  id: unknown;
+  payload: unknown;
+  /** For `put`: the item as the schema has returned it */
+  value?: unknown;
+  baseVersion: number | null;
+  /** Whether the change only applies to the version that the client knows */
+  checked: boolean;
+  ack: (v: number | null) => void;
+  reject: (reason: RejectReason, text?: string) => void;
+}
+
+/** How many changes of clients are written at once at most */
+const MAX_MUTATION_BATCH = 1000;
 
 let nextConnectionId = 0;
 
@@ -376,7 +458,7 @@ export class ServerCollection<TCollection extends Collection> {
       new Changelog<GetParam<TCollection, 'item'>>(options.changelogSize ?? 1000, seq, {
         maxBytes: options.changelogMaxBytes ?? 10_000_000,
       });
-    this.core = { isReady: false, epoch: '', log: createLog() };
+    this.core = { isReady: false, epoch: '', log: createLog(), jobs: [], draining: false };
 
     const init = (state: { epoch: string; seq: number }) => {
       this.epoch = state.epoch;
@@ -533,6 +615,12 @@ export class ServerCollection<TCollection extends Collection> {
       sentSeq: this.log.end,
       mutationWindow: 0,
       mutationCount: 0,
+      openMutations: 0,
+      requestWindow: 0,
+      requestCount: 0,
+      clients: new Set(),
+      syncs: 0,
+      syncWaiters: [],
       outgoing: [],
     };
     this.connections.set(connection, state);
@@ -544,6 +632,12 @@ export class ServerCollection<TCollection extends Collection> {
         [message] = decodeMessages([encoded]) as [typeof encoded];
       } catch {
         // Nothing that our client would send
+        connection.close();
+        return;
+      }
+
+      if (state.q.size >= this.limits.maxQueuedMessages) {
+        // Faster than we can work - and nothing that our client would do
         connection.close();
         return;
       }
@@ -562,6 +656,9 @@ export class ServerCollection<TCollection extends Collection> {
 
       this.removeQueries(connection, state);
       state.q.clear();
+      for (const resolve of state.syncWaiters.splice(0)) {
+        resolve();
+      }
       this.connections.delete(connection);
       cancelMessage();
       cancelClose();
@@ -839,6 +936,21 @@ export class ServerCollection<TCollection extends Collection> {
 
     const limits = this.limits;
 
+    if (message[0] !== 'put' && message[0] !== 'update' && message[0] !== 'delete') {
+      const second = Math.floor(Date.now() / 1000);
+
+      if (state.requestWindow !== second) {
+        state.requestWindow = second;
+        state.requestCount = 0;
+      }
+
+      if (++state.requestCount > limits.maxRequestsPerSecond) {
+        // Nothing that our client would do
+        connection.close();
+        return;
+      }
+    }
+
     switch (message[0]) {
       case 'enable': {
         const [, key, query, cursor, verify] = message;
@@ -879,9 +991,13 @@ export class ServerCollection<TCollection extends Collection> {
       case 'fetch': {
         const [, ids] = message;
 
-        if (ids.length <= limits.maxPullIds) {
-          await this.fetch(connection, state, ids as GetIdType<TCollection>[]);
+        if (ids.length > limits.maxPullIds) {
+          // The client waits for an answer per item. Since it does not get one, it has to start over.
+          connection.close();
+          return;
         }
+
+        await this.fetch(connection, state, ids as GetIdType<TCollection>[]);
         break;
       }
 
@@ -900,7 +1016,18 @@ export class ServerCollection<TCollection extends Collection> {
           return;
         }
 
-        await this.writeQueue(() => this.mutate(connection, message));
+        const [clientId] = message[1];
+
+        if (!state.clients.has(clientId)) {
+          if (state.clients.size >= limits.maxClients) {
+            this.send(connection, [['reject', message[1], 'error', 'Too many clients']]);
+            return;
+          }
+
+          state.clients.add(clientId);
+        }
+
+        await this.enqueueMutation(connection, state, message);
         break;
       }
     }
@@ -1025,12 +1152,40 @@ export class ServerCollection<TCollection extends Collection> {
     state.queries.set(key, queryState);
     this.subscribe(connection, queryState);
 
-    void this.syncQuery(connection, state, queryState, cursor, verify).catch((error) => {
+    void this.limitSyncs(state, queryState.ac.signal, () =>
+      this.syncQuery(connection, state, queryState, cursor, verify),
+    ).catch((error) => {
       if (!queryState.ac.signal.aborted) {
         this.reportError(error, 'Failed to sync query');
         this.send(connection, [['error', key, 'Failed to sync query']]);
       }
     });
+  }
+
+  /** Runs the initial sync of a query - once fewer than `maxConcurrentSyncs` of the connection are running. */
+  protected async limitSyncs(
+    state: ConnectionState<TCollection>,
+    signal: AbortSignal,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    while (state.syncs >= this.limits.maxConcurrentSyncs && !signal.aborted) {
+      await new Promise<void>((resolve) => state.syncWaiters.push(resolve));
+    }
+
+    if (signal.aborted) {
+      // Not needed anymore, e.g. because the query was started again in the meantime. Whoever is next takes the turn.
+      state.syncWaiters.shift()?.();
+      return;
+    }
+
+    state.syncs++;
+
+    try {
+      await action();
+    } finally {
+      state.syncs--;
+      state.syncWaiters.shift()?.();
+    }
   }
 
   protected async syncQuery(
@@ -1204,7 +1359,13 @@ export class ServerCollection<TCollection extends Collection> {
       digest = [mode, cached.count, cached.toString()];
     } else {
       if (!digestWhileStreaming) {
-        for (const entry of await this.listEntries(queryState, state)) {
+        const entries = await this.listEntries(queryState, state);
+
+        if (!entries) {
+          return;
+        }
+
+        for (const entry of entries) {
           accumulator.add(entryHash(mode, entry));
           maxVersion = Math.max(maxVersion, entry.v);
         }
@@ -1250,6 +1411,10 @@ export class ServerCollection<TCollection extends Collection> {
     const mode = this.options.verify ?? 'version';
     const newCursor = this.cursor;
     const entries = await this.listEntries(queryState, state);
+
+    if (!entries) {
+      return;
+    }
 
     // The client's state did not fit the fingerprint. In case that was the fingerprint's fault: Now that all entries are at hand, it is replaced.
     const subscription = this.subscriptions.get(queryState.hash);
@@ -1303,32 +1468,11 @@ export class ServerCollection<TCollection extends Collection> {
     }
 
     const newCursor = this.cursor;
-    const messages: CollectionDownMessage[] = [];
+    const { signal } = queryState.ac;
 
-    for (const id of ids) {
-      let record = this.options.store.get(id);
-      if (isPromise(record)) {
-        record = await record;
-      }
-
-      const item = record ? this.visibleAny(state, record.item) : undefined;
-
-      if (record && item !== undefined) {
-        messages.push(['update', item, record.v]);
-      } else {
-        // If the item still exists, it is just not visible for this connection right now.
-        // That only holds for its current version: It might become visible again without being changed, when another query is started.
-        messages.push(['remove', id, record ? record.v : newCursor[1]]);
-      }
+    if (await this.sendCurrent(connection, state, ids, signal, ['init', key, newCursor, null])) {
+      queryState.synced = true;
     }
-
-    if (queryState.ac.signal.aborted) {
-      return;
-    }
-
-    messages.push(['init', key, newCursor, null]);
-    this.send(connection, messages);
-    queryState.synced = true;
   }
 
   /** The current state of items, as far as the connection may see them */
@@ -1337,21 +1481,104 @@ export class ServerCollection<TCollection extends Collection> {
     state: ConnectionState<TCollection>,
     ids: GetIdType<TCollection>[],
   ): Promise<void> {
-    const messages: CollectionDownMessage[] = [];
+    await this.sendCurrent(connection, state, ids);
+  }
 
-    for (const id of ids) {
-      const record = await this.options.store.get(id);
+  /**
+   * Sends the current state of the given items, as far as the connection may see them: `update` or `remove` per item.
+   * Like the initial sync, in chunks that wait for the transport - however many items are asked for, they are not all held in memory.
+   * @param last sent after the items
+   * @returns false if it was aborted
+   */
+  protected async sendCurrent(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    ids: readonly GetIdType<TCollection>[],
+    signal?: AbortSignal,
+    last?: CollectionDownMessage,
+  ): Promise<boolean> {
+    const chunkSize = this.options.chunkSize ?? 1000;
+    const chunkBytes = this.options.chunkBytes ?? 32_000;
+    // Asking for an item several times gets one answer
+    const unique = Array.from(new Map(ids.map((id) => [simpleHash(id), id])).values());
+    const allowed = this.readFilter(connection);
+    const end = this.log.end;
+    let buffer: CollectionDownMessage[] = [];
+    let bufferBytes = 0;
 
-      const item = record ? this.visibleAny(state, record.item) : undefined;
+    for (let start = 0; start < unique.length; start += chunkSize) {
+      const chunk = unique.slice(start, start + chunkSize);
+      const records = await this.getMany(chunk);
 
-      if (record && item !== undefined) {
-        messages.push(['update', item, record.v]);
-      } else {
-        messages.push(['remove', id, record ? record.v : this.log.end]);
+      if (signal?.aborted || connection.isClosed) {
+        return false;
+      }
+
+      for (const [index, id] of chunk.entries()) {
+        const record = records[index];
+        const item = record ? this.visibleAny(state, record.item) : undefined;
+
+        if (record && item !== undefined) {
+          buffer.push(['update', item, record.v]);
+          bufferBytes += estimateSize(item);
+        } else if (record && this.mayRead(connection, state, record.item, allowed)) {
+          // The item exists, it is just not part of the connection's queries right now.
+          // That only holds for its current version: It might become visible again without being changed, when another query is started.
+          buffer.push(['remove', id, record.v]);
+        } else {
+          // Gone - or nothing the user may read, which has to look the same: Otherwise they could find out which items exist.
+          // Without a version to go by, later states of the item are accepted whatever their version is.
+          buffer.push(['remove', id, end, 0]);
+        }
+
+        if (buffer.length >= chunkSize || bufferBytes >= chunkBytes) {
+          this.send(connection, buffer);
+          buffer = [];
+          bufferBytes = 0;
+          // Don't produce more than the transport can take
+          const writable = connection.whenWritable?.();
+
+          if (writable) {
+            await writable;
+
+            if (signal?.aborted || connection.isClosed) {
+              return false;
+            }
+          }
+        }
       }
     }
 
-    this.send(connection, messages);
+    if (last) {
+      buffer.push(last);
+    }
+
+    this.send(connection, buffer);
+    return true;
+  }
+
+  /** Reads several items at once, if the store can do that. */
+  protected async getMany(
+    ids: readonly GetIdType<TCollection>[],
+  ): Promise<(StoreRecord<TCollection> | null)[]> {
+    const { store } = this.options;
+
+    if (store.getMany && ids.length > 1) {
+      return store.getMany(ids);
+    }
+
+    const records: (StoreRecord<TCollection> | null)[] = [];
+
+    for (const id of ids) {
+      let record = store.get(id);
+      if (isPromise(record)) {
+        record = await record;
+      }
+
+      records.push(record);
+    }
+
+    return records;
   }
 
   /** @param item what the client gets to see of the record */
@@ -1363,12 +1590,19 @@ export class ServerCollection<TCollection extends Collection> {
     return { id, key: simpleHash(id), v: record.v, item };
   }
 
+  /** @returns null if the query was stopped in the meantime */
   protected async listEntries(
     queryState: QueryState<TCollection>,
     state: ConnectionState<TCollection>,
-  ): Promise<KeyedEntry<TCollection>[]> {
+  ): Promise<KeyedEntry<TCollection>[] | null> {
     const { store } = this.options;
     const { query, raw } = queryState;
+    const { signal } = queryState.ac;
+
+    if (signal.aborted) {
+      return null;
+    }
+
     const entries: KeyedEntry<TCollection>[] = [];
     const add = (record: StoreRecord<TCollection>) => {
       const item = this.projection ? this.visible(record.item, query, raw, state) : record.item;
@@ -1385,6 +1619,10 @@ export class ServerCollection<TCollection extends Collection> {
       !this.projection
     ) {
       for await (const { id, v } of await store.listVersions(query)) {
+        if (signal.aborted) {
+          return null;
+        }
+
         entries.push({ id, key: simpleHash(id), v });
       }
     } else {
@@ -1395,6 +1633,10 @@ export class ServerCollection<TCollection extends Collection> {
 
       if (Symbol.asyncIterator in records) {
         for await (const record of records) {
+          if (signal.aborted) {
+            return null;
+          }
+
           add(record);
         }
       } else {
@@ -1407,23 +1649,64 @@ export class ServerCollection<TCollection extends Collection> {
     return entries;
   }
 
-  /** @returns what the user may see of what they ask for - or null, if that is nothing at all */
-  protected authorize(
+  /** @returns the filter that stored items have to match for the user to read them - or null, if they may not read anything */
+  protected readFilter(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    raw: GetParam<TCollection, 'query'>,
   ): GetParam<TCollection, 'query'> | null {
     const { authorizeRead = 'allow-all' } = this.options.collection;
-    const allowed =
+    const allowed: unknown =
       typeof authorizeRead === 'function'
         ? authorizeRead(connection.user)
         : authorizeRead === 'allow-all';
+
+    if (allowed === true) {
+      return {};
+    }
 
     if (allowed === false) {
       return null;
     }
 
-    // Users only get what they ask for and what they are allowed to see
-    return allowed === true ? raw : andFilters(raw, allowed);
+    if (!isPlainObject(allowed)) {
+      // E.g. a promise: Anything but a clear answer means no
+      this.reportError(
+        new Error('authorizeRead has to return a filter or a boolean - synchronously'),
+        'Failed to authorize',
+      );
+      return null;
+    }
+
+    return allowed as GetParam<TCollection, 'query'>;
+  }
+
+  /**
+   * @returns the filter for stored items that results from what the user asks for and what they may read - or null, if that is nothing at all.
+   * For projections, it is only what they may read: What they ask for is applied to what they get to see instead (see `visible`) -
+   * applied to the stored items, it would tell them about fields that the projection hides.
+   */
+  protected authorize(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    raw: GetParam<TCollection, 'query'>,
+  ): GetParam<TCollection, 'query'> | null {
+    const allowed = this.readFilter(connection);
+
+    if (allowed === null) {
+      return null;
+    }
+
+    return this.projection ? allowed : andFilters(raw, allowed);
+  }
+
+  /** Whether the user may read a stored item at all - whether or not it is part of one of the connection's queries */
+  protected mayRead(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    item: GetParam<TCollection, 'item'>,
+    allowed: GetParam<TCollection, 'query'> | null = this.readFilter(connection),
+  ): boolean {
+    return (
+      allowed !== null && matchesUntyped(item, allowed) && this.present(item, state) !== undefined
+    );
   }
 
   /**
@@ -1554,7 +1837,9 @@ export class ServerCollection<TCollection extends Collection> {
 
   /**
    * @returns what a connection gets to see of a stored item, if it is part of a query - otherwise undefined.
-   * For projections, the query also has to match what the client gets to see - so clients can't find out about hidden fields by filtering for them.
+   * @param query what stored items have to match. For projections, that is only what the user may read (see `authorize`).
+   * @param raw what the client asks for. For projections, it is applied to what the client gets to see - and to nothing else,
+   * so clients can't find out about hidden fields by filtering for them.
    */
   protected visible(
     item: GetParam<TCollection, 'item'>,
@@ -1632,243 +1917,511 @@ export class ServerCollection<TCollection extends Collection> {
   // Mutations
   ///////////////////////////////////////////////////////////////////////////////
 
-  protected async mutate(
+  /**
+   * Changes of clients are written one after another - or, if several have arrived while the last write was running, together:
+   * one read for all items, one write for all changes. That is what keeps a store with expensive writes (like a transaction per write)
+   * usable with many clients that write at the same time.
+   * @returns a promise if the connection has to wait before it sends more
+   */
+  protected enqueueMutation(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    message: CollectionUpMessage & { 0: 'put' | 'update' | 'delete' },
-  ): Promise<void> {
-    const { collection, store } = this.options;
-    const [op, mutationId, payload, baseVersion, conditional] = message;
-    const [clientId, n] = mutationId;
-    const state = this.connections.get(connection);
+    state: ConnectionState<TCollection>,
+    message: MutationMessage,
+  ): Promise<void> | undefined {
+    const { core } = this;
+    state.openMutations++;
 
-    if (!state) {
+    const done = new Promise<void>((resolve) => {
+      core.jobs.push({
+        server: this,
+        connection,
+        state,
+        message,
+        done: () => {
+          state.openMutations--;
+          resolve();
+        },
+      });
+    });
+
+    if (!core.draining) {
+      core.draining = true;
+      const root = this.root ?? this;
+      void this.writeQueue(() => root.drainMutations());
+    }
+
+    // A connection can have as many changes in the works as it may send per second. Beyond that, it waits.
+    return state.openMutations >= this.limits.maxMutationsPerSecond ? done : undefined;
+  }
+
+  protected async drainMutations(): Promise<void> {
+    const { core } = this;
+    const jobs = core.jobs.splice(0, MAX_MUTATION_BATCH);
+
+    if (core.jobs.length > 0) {
+      void this.writeQueue(() => this.drainMutations());
+    } else {
+      // Whatever arrives from now on is written together afterwards
+      core.draining = false;
+    }
+
+    if (jobs.length === 1) {
+      const [job] = jobs as [MutationJob];
+      await job.server.mutate(job.connection, job.state, job.message);
+      job.done();
       return;
     }
 
-    const ack = (v: number | null) => {
-      this.send(connection, [['ack', mutationId, v]]);
+    type Entry = { job: MutationJob; draft: MutationDraft };
+    const batch: Entry[] = [];
+    /**
+     * Changes that are processed on their own afterwards, in the order in which they arrived.
+     * Whether a change is one that the client sends again is decided here and now: later on, a newer change of the same client may be done already.
+     */
+    const later: { job: MutationJob; resend: boolean }[] = [];
+    const ids = new Set<string>();
+    const clients = new Set<string>();
+    const seen = new Set<string>();
+    const finished = new Set<MutationJob>();
+
+    const finish = (job: MutationJob) => {
+      if (!finished.has(job)) {
+        finished.add(job);
+        job.server.trackMutation(job.message[1]);
+        job.done();
+      }
     };
 
-    const reject = (reason: RejectReason, text?: string) => {
-      this.send(connection, [['reject', mutationId, reason, text]]);
+    const fail = (job: MutationJob, error: unknown) => {
+      job.server.reportError(error, 'Failed to process mutation');
+
+      if (!finished.has(job)) {
+        job.server.send(job.connection, [['reject', job.message[1], 'error']]);
+        finish(job);
+      }
     };
 
-    if ((this.mutations.get(clientId) ?? -1) >= n) {
+    for (const job of jobs) {
+      const { server, connection, state, message } = job;
+      const [clientId, n] = message[1];
+      const mutationKey = `${n}:${clientId}`;
+
+      if (server.connections.get(connection) !== state) {
+        job.done();
+        continue;
+      }
+
+      if (server.wasProcessed(message[1]) || seen.has(mutationKey)) {
+        clients.add(clientId);
+        later.push({ job, resend: true });
+        continue;
+      }
+
+      seen.add(mutationKey);
+
+      if (clients.has(clientId)) {
+        // An earlier change of this client waits, so this one does as well - the order of a client's changes is kept.
+        later.push({ job, resend: false });
+        continue;
+      }
+
+      try {
+        const draft = await server.draft(connection, message);
+
+        if (!draft) {
+          finish(job);
+          continue;
+        }
+
+        const key = simpleHash(draft.id);
+
+        if (ids.has(key)) {
+          // Changes to the same item build on each other
+          clients.add(clientId);
+          later.push({ job, resend: false });
+        } else {
+          ids.add(key);
+          batch.push({ job, draft });
+        }
+      } catch (error) {
+        fail(job, error);
+      }
+    }
+
+    const written: Entry[] = [];
+    const writes: StoreWrite<TCollection>[] = [];
+    const retry: MutationJob[] = [];
+
+    try {
+      const olds = batch.length > 0 ? await this.getMany(batch.map(({ draft }) => draft.id)) : [];
+
+      for (const [index, entry] of batch.entries()) {
+        const { server, connection, state } = entry.job;
+
+        try {
+          const write = await server.plan(connection, state, entry.draft, olds[index] ?? null);
+
+          if (write) {
+            writes.push(write);
+            written.push(entry);
+          } else {
+            finish(entry.job);
+          }
+        } catch (error) {
+          fail(entry.job, error);
+        }
+      }
+
+      const results = writes.length > 0 ? await this.writeMany(writes) : [];
+
+      for (const [index, { job, draft }] of written.entries()) {
+        const result = results[index] ?? null;
+
+        if (!isConflict(result)) {
+          try {
+            job.server.settle(draft, result);
+          } catch (error) {
+            // The item is written. Clients that miss the change now, get it with their next sync.
+            job.server.reportError(error, 'Failed to publish change');
+          }
+
+          finish(job);
+        } else if (draft.checked) {
+          draft.reject('conflict');
+          finish(job);
+        } else {
+          // Somebody else has written the item in the meantime. Done again on top of that.
+          retry.push(job);
+        }
+      }
+    } catch (error) {
+      // The store has refused the changes as a whole - maybe because of a single one that it can't handle.
+      // So each of them is tried on its own, and only those that really fail are rejected.
+      this.reportError(error, 'Failed to write changes together');
+
+      for (const { job } of batch) {
+        if (!finished.has(job) && !retry.includes(job)) {
+          retry.push(job);
+        }
+      }
+    }
+
+    for (const { job, resend } of [...retry.map((job) => ({ job, resend: false })), ...later]) {
+      if (!finished.has(job)) {
+        await job.server.mutate(job.connection, job.state, job.message, resend);
+        finished.add(job);
+        job.done();
+      }
+    }
+  }
+
+  protected async writeMany(
+    writes: StoreWrite<TCollection>[],
+  ): Promise<StoreWriteResult<TCollection>[]> {
+    const { store } = this.options;
+
+    if (store.writeMany && writes.length > 1) {
+      return store.writeMany(writes);
+    }
+
+    const results: StoreWriteResult<TCollection>[] = [];
+
+    for (const write of writes) {
+      results.push(
+        await (write.type === 'put'
+          ? store.put(write.item, write.options)
+          : store.delete(write.id, write.options)),
+      );
+    }
+
+    return results;
+  }
+
+  protected wasProcessed([clientId, n]: MutationId): boolean {
+    return (this.mutations.get(clientId) ?? -1) >= n;
+  }
+
+  /** A single change of a client, from start to end. */
+  protected async mutate(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    message: MutationMessage,
+    /** Whether the client sends the change again. If not given, that is found out here. */
+    resend?: boolean,
+  ): Promise<void> {
+    const { collection, store } = this.options;
+    const [op, mutationId, payload] = message;
+
+    if (this.connections.get(connection) !== state) {
+      return;
+    }
+
+    if (resend ?? this.wasProcessed(mutationId)) {
       // Has been processed before, the client just did not get the answer.
       // If the item is still as this change has left it, the client learns its version: Its next change to the item can build on that.
+      // Only for items that the user may read - otherwise the answer would tell them what items they can't see are like.
       let v: number | null = null;
 
       try {
-        if (op === 'put') {
-          const id = (payload as Record<string, unknown> | null)?.[collection.id];
-          const current = await store.get(id as GetIdType<TCollection>);
+        const id =
+          op === 'put'
+            ? (payload as Record<string, unknown> | null)?.[collection.id]
+            : op === 'update'
+              ? payload.id
+              : undefined;
+        const current = isValidId(id) ? await store.get(id as GetIdType<TCollection>) : null;
+        const shown =
+          current && this.mayRead(connection, state, current.item)
+            ? this.present(current.item, state)
+            : undefined;
 
-          if (current && deepEqual(this.present(current.item, state), payload)) {
-            v = current.v;
-          }
-        } else if (op === 'update') {
-          const current = await store.get(payload.id as GetIdType<TCollection>);
-          const shown = current && this.present(current.item, state);
-
-          if (current && shown && deepEqual(shown, applyChangeOps(shown, payload.ops))) {
-            v = current.v;
-          }
+        if (
+          current &&
+          shown !== undefined &&
+          deepEqual(shown, op === 'update' ? applyChangeOps(shown as object, payload.ops) : payload)
+        ) {
+          v = current.v;
         }
       } catch {
         // Then the client does not learn the version
       }
 
-      ack(v);
+      this.send(connection, [['ack', mutationId, v]]);
       return;
     }
 
     try {
-      // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
-      const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
-      const writeOptions = checked ? { ifVersion: baseVersion } : undefined;
+      const draft = await this.draft(connection, message);
 
-      if (this.projection && op !== 'delete') {
-        await this.mutateProjection(connection, state, message, checked, ack, reject);
+      if (!draft) {
         return;
       }
 
-      if (op === 'update') {
-        const id = payload.id as GetIdType<TCollection>;
+      // Whatever the policy is, the item is only written if it is still the one that the write was authorized for.
+      // If somebody else has written in between, it is done again on top of that - unless the client insists on its version.
+      for (let attempt = 0; ; attempt++) {
+        const old = (await store.get(draft.id)) ?? null;
+        const write = await this.plan(connection, state, draft, old);
 
-        // Without a version check, somebody else might write between reading the item and writing the result. Then it is done again on top of that.
-        for (let attempt = 0; ; attempt++) {
-          const old = await store.get(id);
-
-          if (!old) {
-            reject('conflict', 'The item does not exist');
-            return;
-          }
-
-          let merged: GetParam<TCollection, 'item'>;
-
-          try {
-            merged = applyChangeOps(old.item, payload.ops);
-          } catch (error) {
-            reject('invalid', errorMessage(error));
-            return;
-          }
-
-          let result = collection.schema['~standard'].validate(merged);
-          if (isPromise(result)) {
-            result = await result;
-          }
-
-          if (result.issues) {
-            reject('invalid', result.issues.map((issue) => issue.message).join(', '));
-            return;
-          }
-
-          const item: GetParam<TCollection, 'item'> = result.value;
-
-          if (!deepEqual(item[collection.id], id)) {
-            reject('invalid', 'The id of an item can not be changed');
-            return;
-          }
-
-          if (!this.mayWrite(connection, old.item, item)) {
-            reject('forbidden');
-            return;
-          }
-
-          if (checked && old.v !== baseVersion) {
-            reject('conflict');
-            return;
-          }
-
-          if (deepEqual(old.item, item)) {
-            ack(old.v);
-            return;
-          }
-
-          const change = await store.put(item, { ifVersion: old.v });
-
-          if (isConflict(change)) {
-            if (checked || attempt >= 5) {
-              reject('conflict');
-              return;
-            }
-
-            continue;
-          }
-
-          if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-            ack(change.record.v);
-            return;
-          }
-
-          this.publish(change);
-          this.whenApplied(change.seq, () => {
-            this.send(connection, [['ack', mutationId, change.seq]]);
-          });
-          return;
-        }
-      }
-
-      if (op === 'put') {
-        let result = collection.schema['~standard'].validate(payload);
-        if (isPromise(result)) {
-          result = await result;
-        }
-
-        if (result.issues) {
-          reject('invalid', result.issues.map((issue) => issue.message).join(', '));
+        if (!write) {
           return;
         }
 
-        const item: GetParam<TCollection, 'item'> = result.value;
-        const old = await store.get(item[collection.id]);
+        const result = await (write.type === 'put'
+          ? store.put(write.item, write.options)
+          : store.delete(write.id, write.options));
 
-        if (!this.mayWrite(connection, old?.item ?? null, item)) {
-          reject('forbidden');
+        if (!isConflict(result)) {
+          this.settle(draft, result);
           return;
         }
 
-        if (old && deepEqual(old.item, item)) {
-          // Nothing would change - typically a change that is sent again, because its confirmation got lost.
-          // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
-          ack(old.v);
+        if (draft.checked || attempt >= MAX_WRITE_ATTEMPTS) {
+          draft.reject('conflict');
           return;
         }
-
-        const change = await store.put(item, writeOptions);
-
-        if (isConflict(change)) {
-          reject('conflict');
-          return;
-        }
-
-        if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-          ack(change.record.v);
-          return;
-        }
-
-        this.publish(change);
-        this.whenApplied(change.seq, () => {
-          this.send(connection, [['ack', mutationId, change.seq]]);
-        });
-      } else {
-        const id = payload as GetIdType<TCollection>;
-        const old = await store.get(id);
-
-        if (!old) {
-          ack(null);
-          return;
-        }
-
-        if (!this.mayWrite(connection, old.item, null)) {
-          reject('forbidden');
-          return;
-        }
-
-        const change = await store.delete(id, writeOptions);
-
-        if (isConflict(change)) {
-          reject('conflict');
-          return;
-        }
-
-        if (change) {
-          this.publish(change);
-        }
-
-        this.whenApplied(change?.seq ?? 0, () => {
-          this.send(connection, [['ack', mutationId, change?.seq ?? null]]);
-        });
       }
     } catch (error) {
       this.reportError(error, 'Failed to process mutation');
-      reject('error');
+      this.send(connection, [['reject', mutationId, 'error']]);
     } finally {
       this.trackMutation(mutationId);
     }
   }
 
   /**
-   * A projection is written: What the client sends is parsed with the projection's schema and merged into the stored item.
-   * The result is validated against the schema of the base collection. Repeated if somebody else writes in the meantime.
+   * First step of a change: what can be told without the stored item - which item it is about, and for a `put` whether the item is valid.
+   * @returns undefined if the change has been answered already
    */
-  protected async mutateProjection(
+  protected async draft(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    message: MutationMessage,
+  ): Promise<MutationDraft | undefined> {
+    const { collection } = this.options;
+    const [op, mutationId, payload, baseVersion, conditional] = message;
+
+    const draft: MutationDraft = {
+      op,
+      id: op === 'update' ? payload.id : payload,
+      payload,
+      baseVersion,
+      // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
+      checked: this.options.writePolicy === 'rejectStale' || conditional === true,
+      ack: (v) => {
+        this.send(connection, [['ack', mutationId, v]]);
+      },
+      reject: (reason, text) => {
+        this.send(connection, [['reject', mutationId, reason, text]]);
+      },
+    };
+
+    if (op === 'put') {
+      // For a projection, that is the projection's schema: Only what fits it gets through to `merge`
+      let result = collection.schema['~standard'].validate(payload);
+      if (isPromise(result)) {
+        result = await result;
+      }
+
+      if (result.issues) {
+        draft.reject(
+          'invalid',
+          this.projection
+            ? formatIssues(result.issues)
+            : result.issues.map((issue) => issue.message).join(', '),
+        );
+        return undefined;
+      }
+
+      draft.value = result.value;
+      draft.id = (result.value as Record<string, unknown>)[collection.id as string];
+
+      if (!isValidId(draft.id)) {
+        draft.reject('invalid', 'Invalid id');
+        return undefined;
+      }
+    }
+
+    return draft;
+  }
+
+  /**
+   * Second step of a change: Given the stored item, work out what is to be written - and whether the user may do that.
+   * The write only applies to the stored item that was given: If it has changed by the time of the write, the write is a conflict and this is done again.
+   * @returns undefined if the change has been answered already
+   */
+  protected async plan(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     state: ConnectionState<TCollection>,
-    [op, , payload, baseVersion]: CollectionUpMessage & { 0: 'put' | 'update' },
-    checked: boolean,
-    ack: (v: number | null) => void,
-    reject: (reason: RejectReason, text?: string) => void,
-  ): Promise<void> {
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+  ): Promise<StoreWrite<TCollection> | undefined> {
+    const { collection } = this.options;
+    const { op, baseVersion, checked, ack } = draft;
+    const id = draft.id as GetIdType<TCollection>;
+    // Whoever may not read the item learns nothing about it from a change that fails - not even that it exists
+    const readable = !old || this.mayRead(connection, state, old.item);
+
+    if (op === 'delete') {
+      if (!old) {
+        ack(null);
+        return undefined;
+      }
+
+      if (!(await this.mayWrite(connection, old.item, null))) {
+        if (readable) {
+          draft.reject('forbidden');
+        } else {
+          ack(null);
+        }
+        return undefined;
+      }
+
+      if (checked && old.v !== baseVersion) {
+        draft.reject('conflict');
+        return undefined;
+      }
+
+      return { type: 'delete', id, options: { ifVersion: old.v } };
+    }
+
+    if (this.projection) {
+      return this.planProjection(connection, state, draft, old, readable);
+    }
+
+    let item: GetParam<TCollection, 'item'>;
+
+    if (op === 'update') {
+      if (!old) {
+        draft.reject('conflict', NOT_FOUND);
+        return undefined;
+      }
+
+      const refuse: MutationDraft['reject'] = readable
+        ? draft.reject
+        : () => draft.reject('conflict', NOT_FOUND);
+
+      let merged: GetParam<TCollection, 'item'>;
+
+      try {
+        merged = applyChangeOps(old.item, (draft.payload as { ops: ChangeOp[] }).ops);
+      } catch (error) {
+        refuse('invalid', errorMessage(error));
+        return undefined;
+      }
+
+      let result = collection.schema['~standard'].validate(merged);
+      if (isPromise(result)) {
+        result = await result;
+      }
+
+      if (result.issues) {
+        refuse('invalid', result.issues.map((issue) => issue.message).join(', '));
+        return undefined;
+      }
+
+      item = result.value;
+
+      if (!deepEqual(item[collection.id], id)) {
+        refuse('invalid', 'The id of an item can not be changed');
+        return undefined;
+      }
+
+      if (!(await this.mayWrite(connection, old.item, item))) {
+        refuse('forbidden');
+        return undefined;
+      }
+
+      if (checked && old.v !== baseVersion) {
+        refuse('conflict');
+        return undefined;
+      }
+
+      if (deepEqual(old.item, item)) {
+        ack(old.v);
+        return undefined;
+      }
+    } else {
+      item = draft.value as GetParam<TCollection, 'item'>;
+
+      if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
+        draft.reject(await this.refusal(connection, draft, old, readable, item));
+        return undefined;
+      }
+
+      if (old && deepEqual(old.item, item)) {
+        // Nothing would change - typically a change that is sent again, because its confirmation got lost.
+        // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
+        ack(old.v);
+        return undefined;
+      }
+
+      if (checked && (old?.v ?? null) !== baseVersion) {
+        draft.reject('conflict');
+        return undefined;
+      }
+    }
+
+    return { type: 'put', item, options: { ifVersion: old?.v ?? null } };
+  }
+
+  /**
+   * A projection is written: What the client sends is parsed with the projection's schema and merged into the stored item.
+   * The result is validated against the schema of the base collection.
+   */
+  protected async planProjection(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+    readable: boolean,
+  ): Promise<StoreWrite<TCollection> | undefined> {
     const projection = this.projection!;
     const base = this.root!.options.collection;
-    const { store } = this.options;
     const idKey = projection.id as string;
-    const id = (
-      op === 'update'
-        ? (payload as { id: unknown }).id
-        : (payload as Record<string, unknown> | null)?.[idKey]
-    ) as GetIdType<TCollection>;
+    const { op, id, baseVersion, checked, ack } = draft;
+    const reject: MutationDraft['reject'] = readable
+      ? draft.reject
+      : () => draft.reject(op === 'update' ? 'conflict' : 'forbidden');
 
     const validate = async (schema: Collection['schema'], value: unknown) => {
       let result = schema['~standard'].validate(value);
@@ -1884,107 +2437,153 @@ export class ServerCollection<TCollection extends Collection> {
       return result.value as Record<string, unknown>;
     };
 
-    for (let attempt = 0; ; attempt++) {
-      const old = id === undefined || id === null ? null : await store.get(id);
-      let input: unknown = payload;
+    let parsed = draft.value as Record<string, unknown> | undefined;
 
-      if (op === 'update') {
-        const shown = old ? this.present(old.item, state) : undefined;
+    if (op === 'update') {
+      const shown = old && readable ? this.present(old.item, state) : undefined;
 
-        if (!old || shown === undefined) {
-          reject('conflict', 'The item does not exist');
-          return;
-        }
+      if (!old || shown === undefined) {
+        draft.reject('conflict', NOT_FOUND);
+        return undefined;
+      }
 
-        try {
-          input = applyChangeOps(shown as object, (payload as { ops: ChangeOp[] }).ops);
-        } catch (error) {
-          reject('invalid', errorMessage(error));
-          return;
-        }
+      let input: unknown;
+
+      try {
+        input = applyChangeOps(shown as object, (draft.payload as { ops: ChangeOp[] }).ops);
+      } catch (error) {
+        reject('invalid', errorMessage(error));
+        return undefined;
       }
 
       // Only what fits the projection gets through to `merge`
-      const parsed = await validate(projection.schema, input);
+      parsed = await validate(projection.schema, input);
 
-      if (!parsed) {
-        return;
-      }
-
-      if (!deepEqual(parsed[idKey], id)) {
+      if (parsed && !deepEqual(parsed[idKey], id)) {
         reject('invalid', 'The id of an item can not be changed');
-        return;
+        return undefined;
+      }
+    }
+
+    if (!parsed) {
+      return undefined;
+    }
+
+    let merged: unknown;
+
+    if (projection.merge) {
+      merged = projection.merge(old?.item ?? null, parsed, connection.user);
+    } else {
+      // What the client sees of the item is replaced: A visible field that it has left out is removed. Hidden fields stay.
+      const rest: Record<string, unknown> = { ...old?.item };
+      const shown = old ? this.present(old.item, state) : undefined;
+
+      for (const key of Object.keys((shown as object | undefined) ?? {})) {
+        delete rest[key];
       }
 
-      const merged = projection.merge
-        ? projection.merge(old?.item ?? null, parsed, connection.user)
-        : { ...old?.item, ...parsed };
-      const item = (await validate(base.schema, merged)) as
-        | GetParam<TCollection, 'item'>
-        | undefined;
+      merged = { ...rest, ...parsed };
+    }
 
-      if (!item) {
-        return;
-      }
+    const item = (await validate(base.schema, merged)) as GetParam<TCollection, 'item'> | undefined;
 
-      if (!deepEqual(item[idKey as keyof typeof item], id)) {
-        reject('invalid', 'The id of an item can not be changed');
-        return;
-      }
+    if (!item) {
+      return undefined;
+    }
 
-      if (!this.mayWrite(connection, old?.item ?? null, item)) {
-        reject('forbidden');
-        return;
-      }
+    if (!deepEqual(item[idKey as keyof typeof item], id)) {
+      reject('invalid', 'The id of an item can not be changed');
+      return undefined;
+    }
 
-      if (checked && (old?.v ?? null) !== baseVersion) {
-        reject('conflict');
-        return;
-      }
+    if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
+      draft.reject(
+        op === 'update' && !readable
+          ? 'conflict'
+          : await this.refusal(connection, draft, old, readable, item),
+      );
+      return undefined;
+    }
 
-      if (old && deepEqual(old.item, item)) {
-        ack(old.v);
-        return;
-      }
+    if (checked && (old?.v ?? null) !== baseVersion) {
+      reject('conflict');
+      return undefined;
+    }
 
-      const change = await store.put(item, { ifVersion: old?.v ?? null });
+    if (old && deepEqual(old.item, item)) {
+      ack(old.v);
+      return undefined;
+    }
 
-      if (isConflict(change)) {
-        if (checked || attempt >= 5) {
-          reject('conflict');
-          return;
-        }
+    return { type: 'put', item, options: { ifVersion: old?.v ?? null } };
+  }
 
-        continue;
-      }
+  /** Last step of a change: It has been written - pass it on and tell the client. */
+  /**
+   * How a `put` is refused that the user may not do. If it hits an item that the user can't see, the answer is the one that they would get
+   * if the item did not exist - as far as that is possible: An unconditional `put` that the user could do if the item did not exist is refused here.
+   */
+  protected async refusal(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+    readable: boolean,
+    item: GetParam<TCollection, 'item'>,
+  ): Promise<'forbidden' | 'conflict'> {
+    if (
+      old &&
+      !readable &&
+      draft.op === 'put' &&
+      draft.checked &&
+      draft.baseVersion !== null &&
+      (await this.mayWrite(connection, null, item))
+    ) {
+      return 'conflict';
+    }
 
-      if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-        ack(change.record.v);
-        return;
-      }
+    return 'forbidden';
+  }
 
-      this.publish(change);
-      this.whenApplied(change.seq, () => ack(change.seq));
-      return;
+  protected settle(
+    draft: MutationDraft,
+    result: Exclude<StoreWriteResult<TCollection>, StoreConflict>,
+  ): void {
+    if (!result) {
+      // Deleted by somebody else in the meantime
+      draft.ack(null);
+    } else if (isUnchanged<GetParam<TCollection, 'item'>>(result)) {
+      draft.ack(result.record.v);
+    } else {
+      this.publish(result);
+      this.whenApplied(result.seq, () => draft.ack(result.seq));
     }
   }
 
-  protected mayWrite(
+  /** Anything but a clear yes means no. */
+  protected async mayWrite(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     oldItem: GetParam<TCollection, 'item'> | null,
     newItem: GetParam<TCollection, 'item'> | null,
-  ): boolean {
+  ): Promise<boolean> {
     const { authorizeWrite = 'disallow-all' } = this.options.collection;
 
-    return typeof authorizeWrite === 'function'
-      ? authorizeWrite({ oldItem, newItem }, connection.user)
-      : authorizeWrite === 'allow-all';
+    if (typeof authorizeWrite !== 'function') {
+      return authorizeWrite === 'allow-all';
+    }
+
+    let allowed: unknown = authorizeWrite({ oldItem, newItem }, connection.user);
+    if (isPromise(allowed)) {
+      allowed = await allowed;
+    }
+
+    return allowed === true;
   }
 
   protected trackMutation([clientId, n]: MutationId): void {
-    // Re-insert, so the map is ordered by last usage
+    // Re-insert, so the map is ordered by last usage. Changes that were written together are not necessarily done in order.
+    const last = Math.max(n, this.mutations.get(clientId) ?? -1);
     this.mutations.delete(clientId);
-    this.mutations.set(clientId, n);
+    this.mutations.set(clientId, last);
 
     if (this.mutations.size > MAX_TRACKED_CLIENTS) {
       const oldest = this.mutations.keys().next();
@@ -2050,10 +2649,15 @@ export class ServerCollection<TCollection extends Collection> {
 
     this.applyChange(change);
 
-    this.options.backplane?.publish(this.options.collection.domain, {
-      node: this.nodeId,
-      change,
-    } satisfies BackplaneMessage<TCollection>);
+    try {
+      this.options.backplane?.publish(this.options.collection.domain, {
+        node: this.nodeId,
+        change,
+      } satisfies BackplaneMessage<TCollection>);
+    } catch (error) {
+      // The change is written and the clients of this node have it. Other nodes notice the gap and read it from the store.
+      this.reportError(error, 'Failed to publish change');
+    }
   }
 
   /**
@@ -2256,7 +2860,8 @@ export class ServerCollection<TCollection extends Collection> {
       ['patch', change.id, ops, change.new!.v, change.old!.v],
     ]);
 
-    return JSON.stringify(patch).length < JSON.stringify(encodedUpdate).length ? patch : undefined;
+    // Both are serialized for sending anyway - and that is kept
+    return messageToJson(patch).length < messageToJson(encodedUpdate).length ? patch : undefined;
   }
 
   protected sendChange(
