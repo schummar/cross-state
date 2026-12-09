@@ -1235,3 +1235,72 @@ describe('writeDebounce', () => {
     expect(store.get('1')?.item.subject).toBe('a');
   });
 });
+
+describe('changes of several clients at the same time', () => {
+  test('are written together: one read and one write for all of them', async () => {
+    const { createPeer, store } = setup();
+    const peers = Array.from({ length: 20 }, () => createPeer());
+    await settle();
+
+    // The store is busy while the changes arrive
+    let release!: () => void;
+    const busy = new Promise<void>((resolve) => (release = resolve));
+    const put = store.put.bind(store);
+    vi.spyOn(store, 'put').mockImplementationOnce(async (...args) => {
+      await busy;
+      return put(...args);
+    });
+    const first = peers[0]!.client.put(createEmail(100));
+    await settle();
+
+    const getMany = vi.spyOn(store, 'getMany');
+    const writeMany = vi.spyOn(store, 'writeMany');
+    const promises = peers.map((peer, index) => peer.client.put(createEmail(200 + index)));
+    // Two changes to the same item: The second one builds on the first
+    promises.push(peers[1]!.client.update('1', { subject: 'First' }));
+    promises.push(peers[2]!.client.update('1', { body: 'Second' }));
+    await settle();
+    release();
+
+    await Promise.all([first, ...promises]);
+
+    expect(getMany).toHaveBeenCalledTimes(1);
+    expect(writeMany).toHaveBeenCalledTimes(1);
+    expect(writeMany.mock.calls[0]![0]).toHaveLength(21);
+    expect(store.get('1')?.item).toMatchObject({ subject: 'First', body: 'Second' });
+    expect(store.list({}, null)).toHaveLength(3 + 1 + 20);
+
+    for (const peer of peers) {
+      expect(peer.client.pending).toEqual([]);
+    }
+  });
+
+  test('a change that is not allowed does not keep the others from being written', async () => {
+    const collection = createCollection({ ...privateEmailCollection, domain: 'batch' });
+    const store = new InMemoryStore({ collection, initialData: exampleEmails });
+    const server = new ServerCollection({ collection, store });
+    const connect = (user: User) => {
+      const link = new DirectConnection<User>({ user, accept: (c) => server.connect(c) });
+      return createClientCollection({ collection, connection: link.client });
+    };
+    const a = connect(alice);
+    const b = connect({ id: '2', name: 'Bob' });
+
+    const results = await Promise.allSettled([
+      a.put(createEmail(1, { subject: 'Mine' })),
+      b.put(createEmail(3, { subject: 'Not mine' })),
+      b.put(createEmail(2, { userId: '2', subject: 'Mine, too' })),
+      a.delete('3'),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual([
+      'fulfilled',
+      'rejected',
+      'fulfilled',
+      'fulfilled',
+    ]);
+    expect(store.get('1')?.item.subject).toBe('Mine');
+    expect(store.get('2')?.item.subject).toBe('Mine, too');
+    expect(store.get('3')).toBeNull();
+  });
+});

@@ -38,6 +38,7 @@ import {
   stripUndefined,
   type CollectionStore,
   type StoreChange,
+  type StoreConflict,
   type StoreRecord,
   type StoreWrite,
   type StoreWriteResult,
@@ -293,6 +294,8 @@ interface ConnectionState<TCollection extends Collection> {
   /** For the rate limit: The second that is currently counted, and the changes within it */
   mutationWindow: number;
   mutationCount: number;
+  /** Changes that have been received, but not answered yet */
+  openMutations: number;
   /** The same for everything else a client can ask for */
   requestWindow: number;
   requestCount: number;
@@ -339,7 +342,39 @@ interface ServerCore<TCollection extends Collection> {
   isReady: boolean;
   epoch: string;
   log: Changelog<GetParam<TCollection, 'item'>>;
+  /** Changes of clients that wait to be written - of the collection and its projections */
+  jobs: MutationJob[];
+  /** Whether somebody is on their way to write them */
+  draining: boolean;
 }
+
+type MutationMessage = CollectionUpMessage & { 0: 'put' | 'update' | 'delete' };
+
+interface MutationJob {
+  /** The server of the collection or projection that the change was sent to */
+  server: ServerCollection<any>;
+  connection: ServerConnection<any>;
+  state: ConnectionState<any>;
+  message: MutationMessage;
+  done: () => void;
+}
+
+/** A change of a client on its way to the store */
+interface MutationDraft {
+  op: MutationMessage[0];
+  id: unknown;
+  payload: unknown;
+  /** For `put`: the item as the schema has returned it */
+  value?: unknown;
+  baseVersion: number | null;
+  /** Whether the change only applies to the version that the client knows */
+  checked: boolean;
+  ack: (v: number | null) => void;
+  reject: (reason: RejectReason, text?: string) => void;
+}
+
+/** How many changes of clients are written at once at most */
+const MAX_MUTATION_BATCH = 1000;
 
 let nextConnectionId = 0;
 
@@ -423,7 +458,7 @@ export class ServerCollection<TCollection extends Collection> {
       new Changelog<GetParam<TCollection, 'item'>>(options.changelogSize ?? 1000, seq, {
         maxBytes: options.changelogMaxBytes ?? 10_000_000,
       });
-    this.core = { isReady: false, epoch: '', log: createLog() };
+    this.core = { isReady: false, epoch: '', log: createLog(), jobs: [], draining: false };
 
     const init = (state: { epoch: string; seq: number }) => {
       this.epoch = state.epoch;
@@ -580,6 +615,7 @@ export class ServerCollection<TCollection extends Collection> {
       sentSeq: this.log.end,
       mutationWindow: 0,
       mutationCount: 0,
+      openMutations: 0,
       requestWindow: 0,
       requestCount: 0,
       clients: new Set(),
@@ -991,7 +1027,7 @@ export class ServerCollection<TCollection extends Collection> {
           state.clients.add(clientId);
         }
 
-        await this.writeQueue(() => this.mutate(connection, message));
+        await this.enqueueMutation(connection, state, message);
         break;
       }
     }
@@ -1881,28 +1917,208 @@ export class ServerCollection<TCollection extends Collection> {
   // Mutations
   ///////////////////////////////////////////////////////////////////////////////
 
-  protected async mutate(
+  /**
+   * Changes of clients are written one after another - or, if several have arrived while the last write was running, together:
+   * one read for all items, one write for all changes. That is what keeps a store with expensive writes (like a transaction per write)
+   * usable with many clients that write at the same time.
+   * @returns a promise if the connection has to wait before it sends more
+   */
+  protected enqueueMutation(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
-    message: CollectionUpMessage & { 0: 'put' | 'update' | 'delete' },
-  ): Promise<void> {
-    const { collection, store } = this.options;
-    const [op, mutationId, payload, baseVersion, conditional] = message;
-    const [clientId, n] = mutationId;
-    const state = this.connections.get(connection);
+    state: ConnectionState<TCollection>,
+    message: MutationMessage,
+  ): Promise<void> | undefined {
+    const { core } = this;
+    state.openMutations++;
 
-    if (!state) {
+    const done = new Promise<void>((resolve) => {
+      core.jobs.push({
+        server: this,
+        connection,
+        state,
+        message,
+        done: () => {
+          state.openMutations--;
+          resolve();
+        },
+      });
+    });
+
+    if (!core.draining) {
+      core.draining = true;
+      const root = this.root ?? this;
+      void this.writeQueue(() => root.drainMutations());
+    }
+
+    // A connection can have as many changes in the works as it may send per second. Beyond that, it waits.
+    return state.openMutations >= this.limits.maxMutationsPerSecond ? done : undefined;
+  }
+
+  protected async drainMutations(): Promise<void> {
+    const { core } = this;
+    const jobs = core.jobs.splice(0, MAX_MUTATION_BATCH);
+
+    if (core.jobs.length > 0) {
+      void this.writeQueue(() => this.drainMutations());
+    } else {
+      // Whatever arrives from now on is written together afterwards
+      core.draining = false;
+    }
+
+    if (jobs.length === 1) {
+      const [job] = jobs as [MutationJob];
+      await job.server.mutate(job.connection, job.state, job.message);
+      job.done();
       return;
     }
 
-    const ack = (v: number | null) => {
-      this.send(connection, [['ack', mutationId, v]]);
+    type Entry = { job: MutationJob; draft: MutationDraft };
+    const batch: Entry[] = [];
+    /** Changes that are processed on their own afterwards, in the order in which they arrived */
+    const later: MutationJob[] = [];
+    const ids = new Set<string>();
+
+    const finish = (job: MutationJob) => {
+      job.server.trackMutation(job.message[1]);
+      job.done();
     };
 
-    const reject = (reason: RejectReason, text?: string) => {
-      this.send(connection, [['reject', mutationId, reason, text]]);
+    const fail = (job: MutationJob, error: unknown) => {
+      job.server.reportError(error, 'Failed to process mutation');
+      job.server.send(job.connection, [['reject', job.message[1], 'error']]);
+      finish(job);
     };
 
-    if ((this.mutations.get(clientId) ?? -1) >= n) {
+    for (const job of jobs) {
+      const { server, connection, state, message } = job;
+
+      if (server.connections.get(connection) !== state) {
+        job.done();
+        continue;
+      }
+
+      if (server.wasProcessed(message[1])) {
+        later.push(job);
+        continue;
+      }
+
+      try {
+        const draft = await server.draft(connection, message);
+
+        if (!draft) {
+          finish(job);
+          continue;
+        }
+
+        const key = simpleHash(draft.id);
+
+        if (ids.has(key) || later.length > 0) {
+          // Changes to the same item build on each other. And whatever follows a change that has to wait, waits as well - so the order is kept.
+          later.push(job);
+        } else {
+          ids.add(key);
+          batch.push({ job, draft });
+        }
+      } catch (error) {
+        fail(job, error);
+      }
+    }
+
+    const written: Entry[] = [];
+    const writes: StoreWrite<TCollection>[] = [];
+
+    try {
+      const olds = batch.length > 0 ? await this.getMany(batch.map(({ draft }) => draft.id)) : [];
+
+      for (const [index, entry] of batch.entries()) {
+        const { server, connection, state } = entry.job;
+
+        try {
+          const write = await server.plan(connection, state, entry.draft, olds[index] ?? null);
+
+          if (write) {
+            writes.push(write);
+            written.push(entry);
+          } else {
+            finish(entry.job);
+          }
+        } catch (error) {
+          fail(entry.job, error);
+        }
+      }
+
+      const results = writes.length > 0 ? await this.writeMany(writes) : [];
+      const retry: MutationJob[] = [];
+
+      for (const [index, { job, draft }] of written.entries()) {
+        const result = results[index] ?? null;
+
+        if (!isConflict(result)) {
+          job.server.settle(draft, result);
+          finish(job);
+        } else if (draft.checked) {
+          draft.reject('conflict');
+          finish(job);
+        } else {
+          // Somebody else has written the item in the meantime. Done again on top of that.
+          retry.push(job);
+        }
+      }
+
+      later.unshift(...retry);
+      written.length = 0;
+    } catch (error) {
+      for (const { job } of written.length > 0 ? written : batch) {
+        fail(job, error);
+      }
+    }
+
+    for (const job of later) {
+      await job.server.mutate(job.connection, job.state, job.message);
+      job.done();
+    }
+  }
+
+  protected async writeMany(
+    writes: StoreWrite<TCollection>[],
+  ): Promise<StoreWriteResult<TCollection>[]> {
+    const { store } = this.options;
+
+    if (store.writeMany && writes.length > 1) {
+      return store.writeMany(writes);
+    }
+
+    const results: StoreWriteResult<TCollection>[] = [];
+
+    for (const write of writes) {
+      results.push(
+        await (write.type === 'put'
+          ? store.put(write.item, write.options)
+          : store.delete(write.id, write.options)),
+      );
+    }
+
+    return results;
+  }
+
+  protected wasProcessed([clientId, n]: MutationId): boolean {
+    return (this.mutations.get(clientId) ?? -1) >= n;
+  }
+
+  /** A single change of a client, from start to end. */
+  protected async mutate(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    message: MutationMessage,
+  ): Promise<void> {
+    const { collection, store } = this.options;
+    const [op, mutationId, payload] = message;
+
+    if (this.connections.get(connection) !== state) {
+      return;
+    }
+
+    if (this.wasProcessed(mutationId)) {
       // Has been processed before, the client just did not get the answer.
       // If the item is still as this change has left it, the client learns its version: Its next change to the item can build on that.
       // Only for items that the user may read - otherwise the answer would tell them what items they can't see are like.
@@ -1932,239 +2148,242 @@ export class ServerCollection<TCollection extends Collection> {
         // Then the client does not learn the version
       }
 
-      ack(v);
+      this.send(connection, [['ack', mutationId, v]]);
       return;
     }
 
     try {
-      // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
-      const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
+      const draft = await this.draft(connection, message);
 
-      if (this.projection && op !== 'delete') {
-        await this.mutateProjection(connection, state, message, checked, ack, reject);
+      if (!draft) {
         return;
       }
 
       // Whatever the policy is, the item is only written if it is still the one that the write was authorized for.
       // If somebody else has written in between, it is done again on top of that - unless the client insists on its version.
-      if (op === 'update') {
-        const id = payload.id as GetIdType<TCollection>;
+      for (let attempt = 0; ; attempt++) {
+        const old = (await store.get(draft.id)) ?? null;
+        const write = await this.plan(connection, state, draft, old);
 
-        for (let attempt = 0; ; attempt++) {
-          const old = await store.get(id);
-
-          if (!old) {
-            reject('conflict', NOT_FOUND);
-            return;
-          }
-
-          // Whoever may not read the item learns nothing about it from a change that fails - not even that it exists
-          const refuse = this.mayRead(connection, state, old.item)
-            ? reject
-            : () => reject('conflict', NOT_FOUND);
-
-          let merged: GetParam<TCollection, 'item'>;
-
-          try {
-            merged = applyChangeOps(old.item, payload.ops);
-          } catch (error) {
-            refuse('invalid', errorMessage(error));
-            return;
-          }
-
-          let result = collection.schema['~standard'].validate(merged);
-          if (isPromise(result)) {
-            result = await result;
-          }
-
-          if (result.issues) {
-            refuse('invalid', result.issues.map((issue) => issue.message).join(', '));
-            return;
-          }
-
-          const item: GetParam<TCollection, 'item'> = result.value;
-
-          if (!deepEqual(item[collection.id], id)) {
-            refuse('invalid', 'The id of an item can not be changed');
-            return;
-          }
-
-          if (!(await this.mayWrite(connection, old.item, item))) {
-            refuse('forbidden');
-            return;
-          }
-
-          if (checked && old.v !== baseVersion) {
-            refuse('conflict');
-            return;
-          }
-
-          if (deepEqual(old.item, item)) {
-            ack(old.v);
-            return;
-          }
-
-          const change = await store.put(item, { ifVersion: old.v });
-
-          if (isConflict(change)) {
-            if (checked || attempt >= MAX_WRITE_ATTEMPTS) {
-              reject('conflict');
-              return;
-            }
-
-            continue;
-          }
-
-          if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-            ack(change.record.v);
-            return;
-          }
-
-          this.publish(change);
-          this.whenApplied(change.seq, () => {
-            this.send(connection, [['ack', mutationId, change.seq]]);
-          });
-          return;
-        }
-      }
-
-      if (op === 'put') {
-        let result = collection.schema['~standard'].validate(payload);
-        if (isPromise(result)) {
-          result = await result;
-        }
-
-        if (result.issues) {
-          reject('invalid', result.issues.map((issue) => issue.message).join(', '));
+        if (!write) {
           return;
         }
 
-        const item: GetParam<TCollection, 'item'> = result.value;
-        const id: GetIdType<TCollection> = item[collection.id];
+        const result = await (write.type === 'put'
+          ? store.put(write.item, write.options)
+          : store.delete(write.id, write.options));
 
-        if (!isValidId(id)) {
-          reject('invalid', 'Invalid id');
+        if (!isConflict(result)) {
+          this.settle(draft, result);
           return;
         }
 
-        for (let attempt = 0; ; attempt++) {
-          const old = await store.get(id);
-
-          if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
-            reject('forbidden');
-            return;
-          }
-
-          if (old && deepEqual(old.item, item)) {
-            // Nothing would change - typically a change that is sent again, because its confirmation got lost.
-            // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
-            ack(old.v);
-            return;
-          }
-
-          if (checked && (old?.v ?? null) !== baseVersion) {
-            reject('conflict');
-            return;
-          }
-
-          const change = await store.put(item, { ifVersion: old?.v ?? null });
-
-          if (isConflict(change)) {
-            if (checked || attempt >= MAX_WRITE_ATTEMPTS) {
-              reject('conflict');
-              return;
-            }
-
-            continue;
-          }
-
-          if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-            ack(change.record.v);
-            return;
-          }
-
-          this.publish(change);
-          this.whenApplied(change.seq, () => {
-            this.send(connection, [['ack', mutationId, change.seq]]);
-          });
-          return;
-        }
-      } else {
-        const id = payload as GetIdType<TCollection>;
-
-        for (let attempt = 0; ; attempt++) {
-          const old = await store.get(id);
-
-          if (!old) {
-            ack(null);
-            return;
-          }
-
-          if (!(await this.mayWrite(connection, old.item, null))) {
-            if (this.mayRead(connection, state, old.item)) {
-              reject('forbidden');
-            } else {
-              // Whoever may not read the item does not learn that it exists
-              ack(null);
-            }
-            return;
-          }
-
-          if (checked && old.v !== baseVersion) {
-            reject('conflict');
-            return;
-          }
-
-          const change = await store.delete(id, { ifVersion: old.v });
-
-          if (isConflict(change)) {
-            if (checked || attempt >= MAX_WRITE_ATTEMPTS) {
-              reject('conflict');
-              return;
-            }
-
-            continue;
-          }
-
-          if (change) {
-            this.publish(change);
-          }
-
-          this.whenApplied(change?.seq ?? 0, () => {
-            this.send(connection, [['ack', mutationId, change?.seq ?? null]]);
-          });
+        if (draft.checked || attempt >= MAX_WRITE_ATTEMPTS) {
+          draft.reject('conflict');
           return;
         }
       }
     } catch (error) {
       this.reportError(error, 'Failed to process mutation');
-      reject('error');
+      this.send(connection, [['reject', mutationId, 'error']]);
     } finally {
       this.trackMutation(mutationId);
     }
   }
 
   /**
-   * A projection is written: What the client sends is parsed with the projection's schema and merged into the stored item.
-   * The result is validated against the schema of the base collection. Repeated if somebody else writes in the meantime.
+   * First step of a change: what can be told without the stored item - which item it is about, and for a `put` whether the item is valid.
+   * @returns undefined if the change has been answered already
    */
-  protected async mutateProjection(
+  protected async draft(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    message: MutationMessage,
+  ): Promise<MutationDraft | undefined> {
+    const { collection } = this.options;
+    const [op, mutationId, payload, baseVersion, conditional] = message;
+
+    const draft: MutationDraft = {
+      op,
+      id: op === 'update' ? payload.id : payload,
+      payload,
+      baseVersion,
+      // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
+      checked: this.options.writePolicy === 'rejectStale' || conditional === true,
+      ack: (v) => {
+        this.send(connection, [['ack', mutationId, v]]);
+      },
+      reject: (reason, text) => {
+        this.send(connection, [['reject', mutationId, reason, text]]);
+      },
+    };
+
+    if (op === 'put') {
+      // For a projection, that is the projection's schema: Only what fits it gets through to `merge`
+      let result = collection.schema['~standard'].validate(payload);
+      if (isPromise(result)) {
+        result = await result;
+      }
+
+      if (result.issues) {
+        draft.reject(
+          'invalid',
+          this.projection
+            ? formatIssues(result.issues)
+            : result.issues.map((issue) => issue.message).join(', '),
+        );
+        return undefined;
+      }
+
+      draft.value = result.value;
+      draft.id = (result.value as Record<string, unknown>)[collection.id as string];
+
+      if (!isValidId(draft.id)) {
+        draft.reject('invalid', 'Invalid id');
+        return undefined;
+      }
+    }
+
+    return draft;
+  }
+
+  /**
+   * Second step of a change: Given the stored item, work out what is to be written - and whether the user may do that.
+   * The write only applies to the stored item that was given: If it has changed by the time of the write, the write is a conflict and this is done again.
+   * @returns undefined if the change has been answered already
+   */
+  protected async plan(
     connection: ServerConnection<GetParam<TCollection, 'user'>>,
     state: ConnectionState<TCollection>,
-    [op, , payload, baseVersion]: CollectionUpMessage & { 0: 'put' | 'update' },
-    checked: boolean,
-    ack: (v: number | null) => void,
-    reject: (reason: RejectReason, text?: string) => void,
-  ): Promise<void> {
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+  ): Promise<StoreWrite<TCollection> | undefined> {
+    const { collection } = this.options;
+    const { op, baseVersion, checked, ack } = draft;
+    const id = draft.id as GetIdType<TCollection>;
+    // Whoever may not read the item learns nothing about it from a change that fails - not even that it exists
+    const readable = !old || this.mayRead(connection, state, old.item);
+
+    if (op === 'delete') {
+      if (!old) {
+        ack(null);
+        return undefined;
+      }
+
+      if (!(await this.mayWrite(connection, old.item, null))) {
+        if (readable) {
+          draft.reject('forbidden');
+        } else {
+          ack(null);
+        }
+        return undefined;
+      }
+
+      if (checked && old.v !== baseVersion) {
+        draft.reject('conflict');
+        return undefined;
+      }
+
+      return { type: 'delete', id, options: { ifVersion: old.v } };
+    }
+
+    if (this.projection) {
+      return this.planProjection(connection, state, draft, old, readable);
+    }
+
+    let item: GetParam<TCollection, 'item'>;
+
+    if (op === 'update') {
+      if (!old) {
+        draft.reject('conflict', NOT_FOUND);
+        return undefined;
+      }
+
+      const refuse: MutationDraft['reject'] = readable
+        ? draft.reject
+        : () => draft.reject('conflict', NOT_FOUND);
+
+      let merged: GetParam<TCollection, 'item'>;
+
+      try {
+        merged = applyChangeOps(old.item, (draft.payload as { ops: ChangeOp[] }).ops);
+      } catch (error) {
+        refuse('invalid', errorMessage(error));
+        return undefined;
+      }
+
+      let result = collection.schema['~standard'].validate(merged);
+      if (isPromise(result)) {
+        result = await result;
+      }
+
+      if (result.issues) {
+        refuse('invalid', result.issues.map((issue) => issue.message).join(', '));
+        return undefined;
+      }
+
+      item = result.value;
+
+      if (!deepEqual(item[collection.id], id)) {
+        refuse('invalid', 'The id of an item can not be changed');
+        return undefined;
+      }
+
+      if (!(await this.mayWrite(connection, old.item, item))) {
+        refuse('forbidden');
+        return undefined;
+      }
+
+      if (checked && old.v !== baseVersion) {
+        refuse('conflict');
+        return undefined;
+      }
+
+      if (deepEqual(old.item, item)) {
+        ack(old.v);
+        return undefined;
+      }
+    } else {
+      item = draft.value as GetParam<TCollection, 'item'>;
+
+      if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
+        draft.reject('forbidden');
+        return undefined;
+      }
+
+      if (old && deepEqual(old.item, item)) {
+        // Nothing would change - typically a change that is sent again, because its confirmation got lost.
+        // It is confirmed without a new version, so nobody else is bothered and it can't be in conflict with itself.
+        ack(old.v);
+        return undefined;
+      }
+
+      if (checked && (old?.v ?? null) !== baseVersion) {
+        draft.reject('conflict');
+        return undefined;
+      }
+    }
+
+    return { type: 'put', item, options: { ifVersion: old?.v ?? null } };
+  }
+
+  /**
+   * A projection is written: What the client sends is parsed with the projection's schema and merged into the stored item.
+   * The result is validated against the schema of the base collection.
+   */
+  protected async planProjection(
+    connection: ServerConnection<GetParam<TCollection, 'user'>>,
+    state: ConnectionState<TCollection>,
+    draft: MutationDraft,
+    old: StoreRecord<TCollection> | null,
+    readable: boolean,
+  ): Promise<StoreWrite<TCollection> | undefined> {
     const projection = this.projection!;
     const base = this.root!.options.collection;
-    const { store } = this.options;
     const idKey = projection.id as string;
-    const id = (
-      op === 'update'
-        ? (payload as { id: unknown }).id
-        : (payload as Record<string, unknown> | null)?.[idKey]
-    ) as GetIdType<TCollection>;
+    const { op, id, baseVersion, checked, ack } = draft;
+    const reject: MutationDraft['reject'] = readable
+      ? draft.reject
+      : () => draft.reject(op === 'update' ? 'conflict' : 'forbidden');
 
     const validate = async (schema: Collection['schema'], value: unknown) => {
       let result = schema['~standard'].validate(value);
@@ -2180,111 +2399,96 @@ export class ServerCollection<TCollection extends Collection> {
       return result.value as Record<string, unknown>;
     };
 
-    if (!isValidId(id)) {
-      reject('invalid', 'Invalid id');
-      return;
-    }
+    let parsed = draft.value as Record<string, unknown> | undefined;
 
-    const answer = reject;
+    if (op === 'update') {
+      const shown = old && readable ? this.present(old.item, state) : undefined;
 
-    for (let attempt = 0; ; attempt++) {
-      const old = await store.get(id);
-      let input: unknown = payload;
+      if (!old || shown === undefined) {
+        draft.reject('conflict', NOT_FOUND);
+        return undefined;
+      }
 
-      // Whoever may not read the stored item learns nothing about it from a change that fails
-      const readable = !old || this.mayRead(connection, state, old.item);
-      reject = readable ? answer : () => answer(op === 'update' ? 'conflict' : 'forbidden');
+      let input: unknown;
 
-      if (op === 'update') {
-        const shown = old && readable ? this.present(old.item, state) : undefined;
-
-        if (!old || shown === undefined) {
-          answer('conflict', NOT_FOUND);
-          return;
-        }
-
-        try {
-          input = applyChangeOps(shown as object, (payload as { ops: ChangeOp[] }).ops);
-        } catch (error) {
-          reject('invalid', errorMessage(error));
-          return;
-        }
+      try {
+        input = applyChangeOps(shown as object, (draft.payload as { ops: ChangeOp[] }).ops);
+      } catch (error) {
+        reject('invalid', errorMessage(error));
+        return undefined;
       }
 
       // Only what fits the projection gets through to `merge`
-      const parsed = await validate(projection.schema, input);
+      parsed = await validate(projection.schema, input);
 
-      if (!parsed) {
-        return;
-      }
-
-      if (!deepEqual(parsed[idKey], id)) {
+      if (parsed && !deepEqual(parsed[idKey], id)) {
         reject('invalid', 'The id of an item can not be changed');
-        return;
+        return undefined;
+      }
+    }
+
+    if (!parsed) {
+      return undefined;
+    }
+
+    let merged: unknown;
+
+    if (projection.merge) {
+      merged = projection.merge(old?.item ?? null, parsed, connection.user);
+    } else {
+      // What the client sees of the item is replaced: A visible field that it has left out is removed. Hidden fields stay.
+      const rest: Record<string, unknown> = { ...old?.item };
+      const shown = old ? this.present(old.item, state) : undefined;
+
+      for (const key of Object.keys((shown as object | undefined) ?? {})) {
+        delete rest[key];
       }
 
-      let merged: unknown;
+      merged = { ...rest, ...parsed };
+    }
 
-      if (projection.merge) {
-        merged = projection.merge(old?.item ?? null, parsed, connection.user);
-      } else {
-        // What the client sees of the item is replaced: A visible field that it has left out is removed. Hidden fields stay.
-        const rest: Record<string, unknown> = { ...old?.item };
-        const shown = old ? this.present(old.item, state) : undefined;
+    const item = (await validate(base.schema, merged)) as GetParam<TCollection, 'item'> | undefined;
 
-        for (const key of Object.keys((shown as object | undefined) ?? {})) {
-          delete rest[key];
-        }
+    if (!item) {
+      return undefined;
+    }
 
-        merged = { ...rest, ...parsed };
-      }
-      const item = (await validate(base.schema, merged)) as
-        | GetParam<TCollection, 'item'>
-        | undefined;
+    if (!deepEqual(item[idKey as keyof typeof item], id)) {
+      reject('invalid', 'The id of an item can not be changed');
+      return undefined;
+    }
 
-      if (!item) {
-        return;
-      }
+    if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
+      reject('forbidden');
+      return undefined;
+    }
 
-      if (!deepEqual(item[idKey as keyof typeof item], id)) {
-        reject('invalid', 'The id of an item can not be changed');
-        return;
-      }
+    if (checked && (old?.v ?? null) !== baseVersion) {
+      reject('conflict');
+      return undefined;
+    }
 
-      if (!(await this.mayWrite(connection, old?.item ?? null, item))) {
-        reject('forbidden');
-        return;
-      }
+    if (old && deepEqual(old.item, item)) {
+      ack(old.v);
+      return undefined;
+    }
 
-      if (checked && (old?.v ?? null) !== baseVersion) {
-        reject('conflict');
-        return;
-      }
+    return { type: 'put', item, options: { ifVersion: old?.v ?? null } };
+  }
 
-      if (old && deepEqual(old.item, item)) {
-        ack(old.v);
-        return;
-      }
-
-      const change = await store.put(item, { ifVersion: old?.v ?? null });
-
-      if (isConflict(change)) {
-        if (checked || attempt >= MAX_WRITE_ATTEMPTS) {
-          answer('conflict');
-          return;
-        }
-
-        continue;
-      }
-
-      if (isUnchanged<GetParam<TCollection, 'item'>>(change)) {
-        ack(change.record.v);
-        return;
-      }
-
-      this.publish(change);
-      this.whenApplied(change.seq, () => ack(change.seq));
-      return;
+  /** Last step of a change: It has been written - pass it on and tell the client. */
+  protected settle(
+    draft: MutationDraft,
+    result: Exclude<StoreWriteResult<TCollection>, StoreConflict>,
+  ): void {
+    if (!result) {
+      // Deleted by somebody else in the meantime
+      draft.ack(null);
+    } else if (isUnchanged<GetParam<TCollection, 'item'>>(result)) {
+      draft.ack(result.record.v);
+    } else {
+      this.publish(result);
+      this.whenApplied(result.seq, () => draft.ack(result.seq));
     }
   }
 
@@ -2309,9 +2513,10 @@ export class ServerCollection<TCollection extends Collection> {
   }
 
   protected trackMutation([clientId, n]: MutationId): void {
-    // Re-insert, so the map is ordered by last usage
+    // Re-insert, so the map is ordered by last usage. Changes that were written together are not necessarily done in order.
+    const last = Math.max(n, this.mutations.get(clientId) ?? -1);
     this.mutations.delete(clientId);
-    this.mutations.set(clientId, n);
+    this.mutations.set(clientId, last);
 
     if (this.mutations.size > MAX_TRACKED_CLIENTS) {
       const oldest = this.mutations.keys().next();

@@ -62,6 +62,10 @@ export class InMemoryStore<
     return this.data.get(this.key(id)) ?? null;
   }
 
+  getMany(ids: readonly GetIdType<TCollection>[]): (StoreRecord<TCollection> | null)[] {
+    return ids.map((id) => this.get(id));
+  }
+
   put(
     item: GetParam<TCollection, 'item'>,
     options?: StoreWriteOptions,

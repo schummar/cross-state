@@ -623,7 +623,13 @@ describe('limits', () => {
         null,
       ]),
     );
-    expect(answers.map((answer) => answer[0])).toEqual(['ack', 'ack', 'ack', 'reject', 'reject']);
+    expect(answers.map((answer) => answer[0]).toSorted()).toEqual([
+      'ack',
+      'ack',
+      'ack',
+      'reject',
+      'reject',
+    ]);
 
     await connection.up(['delete', ['x'.repeat(1000), 1], 'missing', null]);
     expect(connection.isClosed).toBe(true);
