@@ -63,6 +63,10 @@
       "import": "./dist/collection/react.js",
       "require": "./dist/collection/react.cjs"
     },
+    "./collection/sqlite": {
+      "import": "./dist/collection/sqlite.js",
+      "require": "./dist/collection/sqlite.cjs"
+    },
     "./collection/zod": {
       "import": "./dist/collection/zod.js",
       "require": "./dist/collection/zod.cjs"

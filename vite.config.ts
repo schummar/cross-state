@@ -144,6 +144,7 @@ export default defineConfig({
       'collection/react': 'src/collection/useCollection.ts',
       'collection/zod': 'src/collection/zod.ts',
       'collection/mongodb': 'src/collection/mongodb.ts',
+      'collection/sqlite': 'src/collection/sqlite.ts',
     },
     platform: 'neutral',
     sourcemap: true,

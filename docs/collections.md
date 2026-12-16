@@ -21,6 +21,7 @@ npm install cross-state
 | `cross-state/collection/react`   | `useCollection`, `useCollectionQuery`, `useCollectionItem`, `useCollectionItemQuery` |
 | `cross-state/collection/zod`     | `filterSchema` (optional, needs `zod`)                                               |
 | `cross-state/collection/mongodb` | `MongoStore` (optional, needs `mongodb`)                                             |
+| `cross-state/collection/sqlite`  | `SqliteStore` (optional, for `node:sqlite` or `better-sqlite3`)                      |
 
 ## Quick start
 
@@ -938,6 +939,30 @@ Things to know:
 - **The store always talks to the primary**, whatever the read preference of the client is: it reads its own writes and writes in transactions. Fields that are `undefined` are left out instead of being stored as `null`.
 - **If the meta document disappears** (e.g. the database was dropped), the next write fails with an error that says so, and the store starts over with a new epoch: the write after that works, and clients revalidate everything.
 - **Call `store.close()`** on shutdown to stop the change stream.
+
+## SQLite
+
+`SqliteStore` keeps the items in a SQLite table: one row per item with the item as JSON, plus a column and an index for each field in `indexes`. It takes a synchronous connection - `node:sqlite`'s `DatabaseSync` or a `better-sqlite3` database.
+
+```ts
+import { SqliteStore } from 'cross-state/collection/sqlite';
+import { DatabaseSync } from 'node:sqlite';
+
+const server = new ServerCollection({
+  collection: todos,
+  store: new SqliteStore({
+    collection: todos,
+    db: new DatabaseSync('data.sqlite'),
+    indexes: ['userId', 'done'],
+  }),
+});
+```
+
+- **`indexes` decide what SQLite answers.** Conditions on indexed fields (`$eq`, `$in`; `$gt` and friends for numbers and Dates) become SQL, everything else is checked for each item SQLite returns - so the results are the same either way, only the work differs. Indexed fields may only hold strings, numbers, booleans, Dates or nothing; other values are refused when written. Fields added to `indexes` later are filled for the items that are there.
+- **Revalidation reads only ids and versions** when a filter is answered by SQLite alone (all conditions are `$eq`/`$in` with strings on indexed fields).
+- **The sequence lives in the same database** (`metaTable`, default `cross_state_meta`), so a restored backup brings items and sequence back together. Each collection of a database has its own sequence.
+- **Writes run in a savepoint**: a transaction of their own, or part of one that the caller has opened on the connection. `writeMany` is one transaction.
+- **Only the store may write the table.** It does not notice changes from elsewhere; after such changes call `server.resync()`. Several processes on one database need a [backplane](#multiple-servers).
 
 ## Server options
 
