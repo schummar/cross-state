@@ -211,6 +211,9 @@ interface PendingMutation<TCollection extends Collection> extends StoredMutation
   conditional?: boolean;
 }
 
+/** How often subscribers of a query that is still in its first sync hear of the items received so far. */
+const PENDING_NOTIFY_MS = 100;
+
 export class CollQuery<TCollection extends Collection> extends Store<QueryState<TCollection>> {
   status: QueryStatus = 'pending';
   cursor: Cursor | null = null;
@@ -517,6 +520,10 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
     this.disposed = true;
     clearTimeout(this.releaseTimer);
     clearTimeout(this.flushTimer);
+    for (const timer of this.notifyLater.values()) {
+      clearTimeout(timer);
+    }
+    this.notifyLater.clear();
     // Let another client take over the storage
     this.releaseLock?.();
 
@@ -977,10 +984,36 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
           this.dirty.clear();
 
           for (const collQuery of dirty) {
-            collQuery.invalidate();
+            this.notify(collQuery);
           }
         }
       });
+  }
+
+  /** Queries whose subscribers hear of the progress of their first sync later. */
+  protected notifyLater: Map<CollQuery<TCollection>, ReturnType<typeof setTimeout>> = new Map();
+
+  /**
+   * Tell the subscribers of a query that its state has changed. While a query knows nothing yet and is being synced, that happens
+   * at most every `PENDING_NOTIFY_MS`: each notification lists all items received so far, which would make a large first sync quadratic.
+   */
+  protected notify(collQuery: CollQuery<TCollection>): void {
+    if (collQuery.status === 'pending' && collQuery.isSyncing) {
+      if (!this.notifyLater.has(collQuery)) {
+        this.notifyLater.set(
+          collQuery,
+          setTimeout(() => {
+            this.notifyLater.delete(collQuery);
+            collQuery.invalidate();
+          }, PENDING_NOTIFY_MS),
+        );
+      }
+      return;
+    }
+
+    clearTimeout(this.notifyLater.get(collQuery));
+    this.notifyLater.delete(collQuery);
+    collQuery.invalidate();
   }
 
   /** The state of a query has changed. While messages are being processed, notifications are collected. */
@@ -989,7 +1022,7 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       collQuery.refresh(true);
       this.dirty.add(collQuery);
     } else {
-      collQuery.invalidate();
+      this.notify(collQuery);
     }
   }
 
