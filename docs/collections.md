@@ -107,6 +107,26 @@ new WebSocketServer({ port: 8080, perMessageDeflate: COLLECTION_DEFLATE }).on(
 
 With a single collection you can skip the hub and call `todoServer.connect(connection)` directly.
 
+**Collections on demand.** For one collection per tenant, workspace or folder tree, give the hub a `resolve` instead of (or besides) a fixed list. It is called once per connection with the domain of the first message that no collection handles, and the collection it returns gets that message and all later ones. Return `undefined` to ignore the domain. Keep the collections in a map yourself, so all connections share them:
+
+```ts
+const spaces = new Map<string, ServerCollection<typeof files>>();
+
+const hub = new ServerCollectionHub({
+  resolve: (domain) => {
+    const spaceId = domain.match(/^files:(.+)$/)?.[1];
+    if (!spaceId || !spaceExists(spaceId)) return undefined;
+    let server = spaces.get(spaceId);
+    if (!server) {
+      const collection = filesCollection(spaceId); // the same definition, `domain: \`files:${spaceId}\``
+      server = new ServerCollection({ collection, store: storeFor(spaceId) });
+      spaces.set(spaceId, server);
+    }
+    return server;
+  },
+});
+```
+
 **Compress.** Messages are JSON with a lot of repetition. `perMessageDeflate` (supported by all browsers) shrinks an initial sync of 500 items from 448 kB to 24 kB in the benchmark (`test/collection/websocket.test.ts`). `COLLECTION_DEFLATE` holds settings that suit collections: messages under 1 kB are sent as they are, and a smaller compression window than the default keeps the memory per connection down. Pass `true` for the defaults of `ws`, or your own settings. Compression runs in the background, so the server sends the initial sync in chunks of about 32 kB and only produces the next one when the socket has taken the last one (`chunkBytes`). Without that, a large initial sync is buffered in full while it is compressed - in the benchmark, six cold loads of 5 MB each raised the server's memory (RSS) from 78 to 104 MiB with compression; with it, they stay at 78 MiB.
 
 **Refuse with a close code, not an HTTP status.** Browsers don't tell a page why a WebSocket upgrade failed, so a 401 looks just like being offline and the client would retry forever. Accept the socket and close it with `CLOSE_UNAUTHORIZED` (4401) or `CLOSE_FORBIDDEN` (4403) instead. The same works later, for example when the session expires (see [Sessions](#sessions)).

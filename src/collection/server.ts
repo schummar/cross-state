@@ -47,6 +47,7 @@ import disposable from '@lib/disposable';
 import { deepEqual } from '@lib/equals';
 import { simpleHash } from '@lib/hash';
 import isPromise from '@lib/isPromise';
+import type { MaybePromise } from '@lib/maybePromise';
 import { queue, type Queue } from '@lib/queue';
 
 export type WritePolicy =
@@ -2318,7 +2319,17 @@ export function createServerCollection<TCollection extends Collection>(
 }
 
 export interface ServerCollectionHubOptions<TCollections extends Collection[]> {
-  collections: { [K in keyof TCollections]: ServerCollection<TCollections[K]> };
+  collections?: { [K in keyof TCollections]: ServerCollection<TCollections[K]> };
+  /**
+   * Collections that are started on demand, e.g. one per tenant or workspace: called with the domain of the first message
+   * that none of the hub's collections handles, per connection. The collection that it returns is connected and gets that
+   * message and all later ones. Without one, messages of that domain are ignored for the rest of the connection.
+   * Cache the collections yourself - the hub only connects them.
+   */
+  resolve?: (
+    domain: string,
+    connection: ServerConnection<GetParamIntersection<TCollections, 'user'>>,
+  ) => MaybePromise<ServerCollection<any> | undefined>;
 }
 
 /** Bundles multiple collections, so they can share connections. */
@@ -2328,9 +2339,61 @@ export class ServerCollectionHub<const TCollections extends Collection[]> {
   connect(
     connection: ServerConnection<GetParamIntersection<TCollections, 'user'>>,
   ): DisposableCancel {
-    const cancels = this.options.collections.map((collection) => collection.connect(connection));
+    const cancels: (() => void)[] = (this.options.collections ?? []).map((collection) =>
+      collection.connect(connection),
+    );
+    let disposed = false;
+    const { resolve } = this.options;
+
+    if (resolve) {
+      // Messages that arrive while a domain is resolved wait, so the collection gets them in order.
+      const waiting = new Map<string, CollectionUpMessage[]>();
+      const ignored = new Set<string>();
+
+      cancels.push(
+        connection.onUnhandled((domain, messages) => {
+          const held = waiting.get(domain);
+
+          if (held) {
+            held.push(...messages);
+            return;
+          }
+
+          if (ignored.has(domain)) {
+            return;
+          }
+
+          waiting.set(domain, [...messages]);
+
+          void Promise.resolve()
+            .then(() => resolve(domain, connection))
+            .catch((error: unknown) => {
+              console.error(`[${domain}] Failed to resolve collection:`, error);
+              return undefined;
+            })
+            .then((collection) => {
+              const messages = waiting.get(domain) ?? [];
+              waiting.delete(domain);
+
+              if (disposed) {
+                return;
+              }
+
+              if (!collection || collection.options.collection.domain !== domain) {
+                ignored.add(domain);
+                return;
+              }
+
+              cancels.push(collection.connect(connection));
+              connection.receive(domain, messages);
+            });
+        }),
+      );
+    }
 
     return disposable(() => {
+      disposed = true;
+
       for (const cancel of cancels) {
         cancel();
       }
@@ -2338,7 +2401,7 @@ export class ServerCollectionHub<const TCollections extends Collection[]> {
   }
 
   dispose(): void {
-    for (const collection of this.options.collections) {
+    for (const collection of this.options.collections ?? []) {
       collection.dispose();
     }
   }

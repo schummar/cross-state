@@ -27,12 +27,33 @@ export abstract class Connection<TIn, TOut> {
     });
   }
 
+  protected unhandledListeners: Set<(domain: string, messages: TIn[]) => void> = new Set();
+
+  /** Messages for a domain that nobody listens to - e.g. to start a collection on demand. */
+  onUnhandled(listener: (domain: string, messages: TIn[]) => void): DisposableCancel {
+    this.unhandledListeners.add(listener);
+
+    return disposable(() => {
+      this.unhandledListeners.delete(listener);
+    });
+  }
+
   receive(domain: string, messages: TIn[]): void {
+    let handled = false;
+
     for (const listener of Array.from(this.listeners)) {
       if (listener.domain === domain) {
+        handled = true;
+
         for (const message of messages) {
           listener.onMessage(message);
         }
+      }
+    }
+
+    if (!handled) {
+      for (const listener of Array.from(this.unhandledListeners)) {
+        listener(domain, messages);
       }
     }
   }
