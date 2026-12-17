@@ -297,6 +297,19 @@ interface ServerCore<TCollection extends Collection> {
 
 let nextConnectionId = 0;
 
+/**
+ * Thrown by a store to refuse a client's write for a reason of its own - a name that is taken, a rule of the domain. The client's
+ * change is rolled back and `onReject` gets `reason` and the message. Anything else a store throws is reported as `'error'`.
+ */
+export class StoreRejection extends Error {
+  constructor(
+    public readonly reason: RejectReason,
+    message?: string,
+  ) {
+    super(message);
+  }
+}
+
 /** Thrown when the server writes an item that does not fit the schema of the collection. */
 export class CollectionValidationError extends Error {
   constructor(
@@ -1686,7 +1699,8 @@ export class ServerCollection<TCollection extends Collection> {
     try {
       // Clients mark changes that they have held back for a while: Those must not overwrite what has happened in the meantime.
       const checked = this.options.writePolicy === 'rejectStale' || conditional === true;
-      const writeOptions = checked ? { ifVersion: baseVersion } : undefined;
+      const user = connection.user;
+      const writeOptions = checked ? { ifVersion: baseVersion, user } : { user };
 
       if (this.projection && op !== 'delete') {
         await this.mutateProjection(connection, state, message, checked, ack, reject);
@@ -1746,7 +1760,7 @@ export class ServerCollection<TCollection extends Collection> {
             return;
           }
 
-          const change = await store.put(item, { ifVersion: old.v });
+          const change = await store.put(item, { ifVersion: old.v, user });
 
           if (isConflict(change)) {
             if (checked || attempt >= 5) {
@@ -1842,6 +1856,11 @@ export class ServerCollection<TCollection extends Collection> {
         });
       }
     } catch (error) {
+      if (error instanceof StoreRejection) {
+        reject(error.reason, error.message);
+        return;
+      }
+
       this.reportError(error, 'Failed to process mutation');
       reject('error');
     } finally {
@@ -1948,7 +1967,7 @@ export class ServerCollection<TCollection extends Collection> {
         return;
       }
 
-      const change = await store.put(item, { ifVersion: old?.v ?? null });
+      const change = await store.put(item, { ifVersion: old?.v ?? null, user: connection.user });
 
       if (isConflict(change)) {
         if (checked || attempt >= 5) {

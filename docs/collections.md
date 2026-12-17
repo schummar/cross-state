@@ -118,7 +118,7 @@ const hub = new ServerCollectionHub({
     if (!spaceId || !spaceExists(spaceId)) return undefined;
     let server = spaces.get(spaceId);
     if (!server) {
-      const collection = filesCollection(spaceId); // the same definition, `domain: \`files:${spaceId}\``
+      const collection = filesCollection(spaceId); // the same definition, domain `files:<spaceId>`
       server = new ServerCollection({ collection, store: storeFor(spaceId) });
       spaces.set(spaceId, server);
     }
@@ -1099,6 +1099,8 @@ interface CollectionStore {
 All methods may be async, `list` may return an async iterable. `epoch` identifies the lifetime of the sequence: it has to change whenever versions can not be compared with earlier ones anymore, e.g. after restoring a backup.
 
 `skipUnchanged` asks the store not to write an item that it already holds like that. A store that ignores the option still works - it just writes and notifies every time. `writeMany` takes the writes of a batch, returns one result per write as `put` and `delete` would, and gives the changes consecutive sequence numbers in their order. Without it, the server writes the items of a batch one by one.
+
+**Client writes.** For a write that a client sent, `options.user` is the user of its connection (as `authorizeWrite` gets it); writes of the server itself have none. A store that writes somewhere with rules of its own - a file system, another API - can refuse a write by throwing `StoreRejection(reason, message)`: the client's change is rolled back, and `onReject` gets the reason and the message. Anything else a store throws is reported through `onError` and rejected as `'error'`. A store may also write something else than it was given - a name made unique, a field filled in: the client then gets the stored item.
 
 A store that notices changes itself - whoever made them - can report them through `watch`, in the order of their sequence numbers. Servers then need no backplane. `'reset'` tells them that the store has lost track, which makes clients revalidate.
 

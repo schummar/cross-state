@@ -24,6 +24,11 @@ export interface StoreWriteOptions {
    * The store returns `{ unchanged: true, record }` instead of a change. Stores that ignore this option still work, they just write every time.
    */
   skipUnchanged?: boolean;
+  /**
+   * For a client's write: the user of its connection, as `authorizeWrite` gets it. Absent for writes of the server itself.
+   * Lets a store do what the user may or must do differently, e.g. record who it was.
+   */
+  user?: unknown;
 }
 
 export interface StoreConflict {
