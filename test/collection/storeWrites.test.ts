@@ -21,6 +21,7 @@ class RuleStore extends InMemoryStore<typeof collection> {
     this.seen.push(options);
     if (item.subject === 'taken') throw new StoreRejection('conflict', 'That subject is taken.');
     if (item.subject === 'broken') throw new Error('disk full');
+    if (item.subject === 'twin') return super.put({ ...item, subject: 'twin (2)' }, options);
     return super.put(item, options);
   }
 }
@@ -65,5 +66,17 @@ describe('stores and client writes', () => {
     await expect(client.update(exampleEmails[0]!.id, { subject: 'broken' })).rejects.toThrow();
     expect(onReject).toHaveBeenCalledWith(expect.objectContaining({ reason: 'error' }));
     expect(onError).toHaveBeenCalled();
+  });
+
+  test('a client gets what the store has made of its write', async () => {
+    const { client } = setup();
+    const query = client.getQuery({});
+    const unsubscribe = query.subscribe(() => undefined);
+    await client.get({});
+    await client.update(exampleEmails[0]!.id, { subject: 'twin' });
+
+    await vi.waitFor(() => expect(client.getItem(exampleEmails[0]!.id)?.subject).toBe('twin (2)'));
+    expect(query.get().items.find((x) => x.id === exampleEmails[0]!.id)?.subject).toBe('twin (2)');
+    unsubscribe();
   });
 });
