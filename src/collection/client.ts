@@ -977,17 +977,19 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       .catch((error) => {
         console.error(`[${this.options.collection.domain}] Failed to process message:`, error);
       })
-      .finally(() => {
-        if (--this.inFlight === 0) {
-          // Subscribers are only notified once per batch of messages
-          const dirty = Array.from(this.dirty);
-          this.dirty.clear();
+      .finally(() => this.endBatch());
+  }
 
-          for (const collQuery of dirty) {
-            this.notify(collQuery);
-          }
-        }
-      });
+  /** Subscribers are only notified once per batch of messages - or of items read from the storage. */
+  protected endBatch(): void {
+    if (--this.inFlight === 0) {
+      const dirty = Array.from(this.dirty);
+      this.dirty.clear();
+
+      for (const collQuery of dirty) {
+        this.notify(collQuery);
+      }
+    }
   }
 
   /** Queries whose subscribers hear of the progress of their first sync later. */
@@ -2167,17 +2169,33 @@ export class ClientCollection<TCollection extends Collection> implements Disposa
       });
     };
 
-    return then(
-      then(
-        storage.readItems(Array.from(keys), (key, stored) => {
-          if (matchesOneOf(stored.item, byKey)) {
-            add(key, stored);
-          }
-        }),
-        scan,
-      ),
-      confirm,
-    );
+    // Each item that is read would otherwise notify the subscribers of its queries, which recalculate their whole result.
+    this.inFlight++;
+    let result: void | Promise<void>;
+
+    try {
+      result = then(
+        then(
+          storage.readItems(Array.from(keys), (key, stored) => {
+            if (matchesOneOf(stored.item, byKey)) {
+              add(key, stored);
+            }
+          }),
+          scan,
+        ),
+        confirm,
+      );
+    } catch (error) {
+      this.endBatch();
+      throw error;
+    }
+
+    if (isPromise(result)) {
+      return result.finally(() => this.endBatch());
+    }
+
+    this.endBatch();
+    return result;
   }
 
   /**

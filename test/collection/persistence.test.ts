@@ -17,6 +17,28 @@ describe.each([
     return { ...peer, query: collQuery, cancel };
   }
 
+  test('items read from the storage notify the subscribers once, not once per item', async () => {
+    const storage = new TestStorage(delay);
+    const context = setup({
+      initialData: Array.from({ length: 200 }, (_, i) => createEmail(i + 1)),
+    });
+    const first = await synced(storage, context);
+    first.cancel();
+    first.link.disconnect();
+
+    const peer = context.createPeer(undefined, { storage });
+    peer.link.disconnect();
+    await peer.client.ready;
+    const query = peer.client.getQuery({});
+    const counts: number[] = [];
+    const cancel = query.subscribe((state) => counts.push(state.items.length));
+    await vi.waitFor(() => expect(query.get().status).toBe('local'));
+
+    expect(counts.at(-1)).toBe(200);
+    expect(counts.length).toBeLessThan(5);
+    cancel();
+  });
+
   test('items and positions are written to storage', async () => {
     const storage = new TestStorage(delay);
     const context = setup();
